@@ -11,14 +11,18 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import { fetchGithub } from './github.js'
 import { fetchJira, resolveJira } from './jira.js'
+import { TEST_MESSAGE, diff, filterEvents, formatMessage, type DshImService, type NotifyState } from './notify.js'
 import { errorText, log, setLogger } from './util.js'
 import {
   DATA_API_PATH,
+  IM_API_PATH,
+  IM_TEST_API_PATH,
   PLUGIN_ID,
   REFRESH_API_PATH,
   SETTINGS_API_PATH,
   normalizeSettings,
   type DataPayload,
+  type ImStatus,
   type PublicSettings,
   type SettingsUpdate,
   type WorkboardSettings,
@@ -99,6 +103,80 @@ export function apply(ctx: Context): void {
 
   let settings = readSettings()
   let snapshot = readSnapshot()
+
+  /* ─────────── Optional DSH-IM notifications ─────────── */
+
+  // DSH-IM is optional: the service is only used while it is loaded; without it nothing is sent.
+  let dshIm: DshImService | null = null
+  let imLast: ImStatus['last']
+  const notifyFile = join(pluginDir, 'notify-state.json')
+  const readNotifyState = (): NotifyState | null => {
+    try {
+      const parsed = JSON.parse(readFileSync(notifyFile, 'utf8')) as NotifyState
+      return parsed?.version === 1 ? parsed : null
+    } catch {
+      return null
+    }
+  }
+  const writeNotifyState = (value: NotifyState): void => {
+    try {
+      mkdirSync(pluginDir, { recursive: true })
+      writeFileSync(`${notifyFile}.tmp`, JSON.stringify(value), 'utf8')
+      renameSync(`${notifyFile}.tmp`, notifyFile)
+    } catch (error) {
+      log(`Failed to write notify state: ${errorText(error)}`)
+    }
+  }
+
+  ctx.inject(['dshIm'], (imCtx) => {
+    imCtx.effect(() => {
+      dshIm = (imCtx as typeof imCtx & { dshIm: DshImService }).dshIm
+      log('DSH-IM service available: IM notifications can be used')
+      return () => {
+        dshIm = null
+      }
+    }, `${PLUGIN_ID}: dsh-im`)
+  })
+
+  /** Announce new events once; the announced state is updated even when IM is off, so enabling it later does not flood. */
+  const notify = async (next: WorkboardSnapshot): Promise<void> => {
+    const { events, next: state } = diff(next, readNotifyState())
+    writeNotifyState(state)
+    const current = settings
+    const wanted = filterEvents(events, current)
+    if (!current.imEnabled || wanted.length === 0) return
+    if (!dshIm || !current.imBotId || !current.imTargetId) {
+      imLast = { at: new Date().toISOString(), ok: false, events: wanted.length, error: dshIm ? 'Bot or target is not set' : 'DSH-IM is not loaded' }
+      return
+    }
+    try {
+      const text = formatMessage(wanted, next.github.jenkinsLabel ?? 'Jenkins')
+      await dshIm.send(current.imBotId, current.imTargetId, text, { format: 'markdown', signal: AbortSignal.timeout(30_000) })
+      imLast = { at: new Date().toISOString(), ok: true, events: wanted.length }
+      log(`IM notification sent (${wanted.length} event(s))`)
+    } catch (error) {
+      // No retry: a timed-out send may still have been delivered (see the DSH-IM delivery semantics).
+      const code = (error as { code?: string }).code
+      imLast = { at: new Date().toISOString(), ok: false, events: wanted.length, error: `${code ? `${code}: ` : ''}${errorText(error)}` }
+      log(`IM notification failed: ${imLast.error}`)
+    }
+  }
+
+  const imStatus = async (): Promise<ImStatus> => {
+    if (!dshIm) return { available: false, bots: [], last: imLast }
+    try {
+      const bots = (await dshIm.listBots?.()) ?? []
+      const withTargets = await Promise.all(bots.map(async (bot) => ({
+        botId: bot.botId,
+        channel: bot.channel,
+        targets: ((await dshIm?.listTargets?.(bot.botId).catch(() => [])) ?? [])
+          .map((t) => ({ targetId: t.targetId, name: t.name, kind: t.kind })),
+      })))
+      return { available: true, bots: withTargets, last: imLast }
+    } catch (error) {
+      return { available: true, bots: [], error: errorText(error), last: imLast }
+    }
+  }
   let refreshing: Promise<void> | null = null
   /** Settings changed while a refresh was running: run once more with the new settings. */
   let rerun = false
@@ -171,6 +249,7 @@ export function apply(ctx: Context): void {
       }
       snapshot = next
       writeSnapshot(next)
+      await notify(next)
       log(
         `Refresh done (${Date.now() - started}ms): Jira ${next.jira.ok ? `${next.jira.items.length} issues, ${next.jira.mentions.length} mentions` : `failed - ${next.jira.error}`}; ` +
         `GitHub ${next.github.ok ? `${next.github.items.length} PRs` : `failed - ${next.github.error}`}`,
@@ -225,9 +304,10 @@ export function apply(ctx: Context): void {
               jiraToken: update.clearJiraToken ? undefined : update.jiraToken?.trim() || settings.jiraToken,
               githubToken: update.clearGithubToken ? undefined : update.githubToken?.trim() || settings.githubToken,
             }
-            const { autoRefresh: _a, refreshMinutes: _r, ...sourceFields } = merged
-            const { autoRefresh: _b, refreshMinutes: _s, ...previousFields } = settings
-            const sourcesChanged = JSON.stringify(sourceFields) !== JSON.stringify(previousFields)
+            // Only settings that change what is fetched trigger a refresh.
+            const sourceKey = (value: StoredSettings): string => JSON.stringify(
+              Object.entries(value).filter(([key]) => key !== 'autoRefresh' && key !== 'refreshMinutes' && !key.startsWith('im')))
+            const sourcesChanged = sourceKey(merged) !== sourceKey(settings)
             settings = merged
             writeSettings(merged)
             if (sourcesChanged) void refresh(true)
@@ -250,6 +330,41 @@ export function apply(ctx: Context): void {
           await refresh()
           while (refreshing) await refreshing
           sendJson(res, 200, payload())
+        },
+      }))
+      disposers.push(web.register({
+        kind: 'exact',
+        path: IM_API_PATH,
+        handler: async (_req, res) => sendJson(res, 200, await imStatus()),
+      }))
+      disposers.push(web.register({
+        kind: 'exact',
+        path: IM_TEST_API_PATH,
+        handler: async (req, res) => {
+          if (req.method !== 'POST') {
+            res.setHeader('allow', 'POST')
+            sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' })
+            return
+          }
+          if (!dshIm) {
+            sendJson(res, 200, { sent: false, error: 'DSH-IM is not loaded in this DSH' })
+            return
+          }
+          try {
+            // The draft from the settings form may be tested before it is saved.
+            const body = JSON.parse((await readBody(req, 4 * 1024)) || '{}') as { botId?: unknown; targetId?: unknown }
+            const botId = typeof body.botId === 'string' && body.botId.trim() ? body.botId.trim() : settings.imBotId
+            const targetId = typeof body.targetId === 'string' && body.targetId.trim() ? body.targetId.trim() : settings.imTargetId
+            if (!botId || !targetId) {
+              sendJson(res, 200, { sent: false, error: 'Choose a bot and a target first' })
+              return
+            }
+            const result = await dshIm.send(botId, targetId, TEST_MESSAGE, { format: 'markdown', signal: AbortSignal.timeout(30_000) })
+            sendJson(res, 200, { sent: result?.sent === true })
+          } catch (error) {
+            const code = (error as { code?: string }).code
+            sendJson(res, 200, { sent: false, error: `${code ? `${code}: ` : ''}${errorText(error)}` })
+          }
         },
       }))
       return () => {

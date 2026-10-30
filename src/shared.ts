@@ -15,6 +15,8 @@ export const PLUGIN_ID = '@dsh-external/dsh-plugin-workboard'
 export const DATA_API_PATH = '/api/dsh-plugin-workboard/data'
 export const SETTINGS_API_PATH = '/api/dsh-plugin-workboard/settings'
 export const REFRESH_API_PATH = '/api/dsh-plugin-workboard/refresh'
+export const IM_API_PATH = '/api/dsh-plugin-workboard/im'
+export const IM_TEST_API_PATH = '/api/dsh-plugin-workboard/im/test'
 
 /** Merged PRs are only kept when `includeMerged` is on; closed-unmerged PRs are always dropped. */
 export const DEFAULT_GITHUB_QUERY = 'is:pr author:@me archived:false sort:updated-desc'
@@ -43,6 +45,14 @@ export interface WorkboardSettings {
   autoRefresh: boolean
   /** Auto refresh interval in minutes (1-120). */
   refreshMinutes: number
+  /** Push new events through DSH-IM (optional; ignored when DSH-IM is not loaded). */
+  imEnabled: boolean
+  /** DSH-IM bot id and saved delivery target id ("Copy call parameters" in the IM bot settings). */
+  imBotId: string
+  imTargetId: string
+  imNotifyFailures: boolean
+  imNotifyAssignments: boolean
+  imNotifyMentions: boolean
 }
 
 /** Settings as seen by the client: only reports whether tokens are configured. */
@@ -72,6 +82,12 @@ export const DEFAULT_SETTINGS: WorkboardSettings = {
   jenkinsUrl: '',
   autoRefresh: true,
   refreshMinutes: 5,
+  imEnabled: false,
+  imBotId: '',
+  imTargetId: '',
+  imNotifyFailures: true,
+  imNotifyAssignments: true,
+  imNotifyMentions: true,
 }
 
 /* ─────────────────────────── Jira ─────────────────────────── */
@@ -216,6 +232,15 @@ export interface WorkboardSnapshot {
   }
 }
 
+/** DSH-IM integration status for the settings UI (routes and credentials are never included). */
+export interface ImStatus {
+  /** Whether the DSH-IM service is loaded in this DSH. */
+  available: boolean
+  bots: Array<{ botId: string; channel: string; targets: Array<{ targetId: string; name?: string; kind: string }> }>
+  error?: string
+  last?: { at: string; ok: boolean; events: number; error?: string }
+}
+
 export interface DataPayload {
   snapshot: WorkboardSnapshot | null
   refreshing: boolean
@@ -232,6 +257,10 @@ function normalizeList(value: unknown, fallback: string, upper = false): string 
   if (typeof value !== 'string') return fallback
   const items = value.split(',').map((v) => v.trim()).filter(Boolean)
   return [...new Set(upper ? items.map((v) => v.toUpperCase()) : items)].join(', ')
+}
+
+function bool(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback
 }
 
 function int(value: unknown, fallback: number, min: number, max: number): number {
@@ -266,6 +295,12 @@ export function normalizeSettings(raw: unknown): WorkboardSettings {
     jenkinsUrl: url(input.jenkinsUrl),
     autoRefresh: typeof input.autoRefresh === 'boolean' ? input.autoRefresh : d.autoRefresh,
     refreshMinutes: int(input.refreshMinutes, d.refreshMinutes, 1, 120),
+    imEnabled: bool(input.imEnabled, d.imEnabled),
+    imBotId: str(input.imBotId, d.imBotId),
+    imTargetId: str(input.imTargetId, d.imTargetId),
+    imNotifyFailures: bool(input.imNotifyFailures, d.imNotifyFailures),
+    imNotifyAssignments: bool(input.imNotifyAssignments, d.imNotifyAssignments),
+    imNotifyMentions: bool(input.imNotifyMentions, d.imNotifyMentions),
   }
 }
 

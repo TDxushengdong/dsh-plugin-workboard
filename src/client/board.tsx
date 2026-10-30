@@ -14,6 +14,7 @@ import {
   type CiState,
   type DeployEnv,
   type FailureReason,
+  type ImStatus,
   type JiraIssue,
   type JiraMention,
   type PublicSettings,
@@ -124,6 +125,7 @@ textarea.wb-input{resize:vertical;min-height:58px;font-family:ui-monospace,SFMon
 .wb-input:focus{border-color:var(--dsw-alias-brand-primary,#3b6ef6)}
 .wb-inline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .wb-check-label{display:flex;align-items:center;gap:7px;font-size:12px;cursor:pointer}
+.wb-field label.wb-check-label{font-weight:400}
 .wb-err-text{color:var(--wb-fail);font-size:12px}
 .wb-spin{animation:wb-rot .8s linear infinite}
 @keyframes wb-rot{to{transform:rotate(360deg)}}
@@ -707,7 +709,8 @@ function PrCard(props: {
 
 type Draft = Pick<PublicSettings,
   'jiraBaseUrl' | 'jiraEmail' | 'supportIssueTypes' | 'excludedLabels' | 'excludedProjects' | 'windowDays' |
-  'githubQuery' | 'includeMerged' | 'jenkinsUrl' | 'autoRefresh' | 'refreshMinutes'>
+  'githubQuery' | 'includeMerged' | 'jenkinsUrl' | 'autoRefresh' | 'refreshMinutes' |
+  'imEnabled' | 'imBotId' | 'imTargetId' | 'imNotifyFailures' | 'imNotifyAssignments' | 'imNotifyMentions'>
 
 function draftFrom(settings: PublicSettings | undefined): Draft {
   return {
@@ -722,7 +725,105 @@ function draftFrom(settings: PublicSettings | undefined): Draft {
     jenkinsUrl: settings?.jenkinsUrl ?? '',
     autoRefresh: settings?.autoRefresh ?? true,
     refreshMinutes: settings?.refreshMinutes ?? 5,
+    imEnabled: settings?.imEnabled ?? false,
+    imBotId: settings?.imBotId ?? '',
+    imTargetId: settings?.imTargetId ?? '',
+    imNotifyFailures: settings?.imNotifyFailures ?? true,
+    imNotifyAssignments: settings?.imNotifyAssignments ?? true,
+    imNotifyMentions: settings?.imNotifyMentions ?? true,
   }
+}
+
+/** Optional DSH-IM notifications: bot / target pickers from DSH-IM, event switches and a test button. */
+function ImSettings(props: {
+  store: WorkboardStore
+  draft: Draft
+  set: <K extends keyof Draft>(key: K, value: Draft[K]) => void
+}): JSX.Element {
+  const { store, draft, set } = props
+  const [status, setStatus] = useState<ImStatus | null>(null)
+  const [testing, setTesting] = useState(false)
+  const [testResult, setTestResult] = useState<{ sent: boolean; error?: string } | null>(null)
+
+  useEffect(() => {
+    let alive = true
+    void store.loadIm().then((value) => {
+      if (alive) setStatus(value)
+    })
+    return () => {
+      alive = false
+    }
+  }, [store])
+
+  const bots = status?.bots ?? []
+  const bot = bots.find((b) => b.botId === draft.imBotId)
+  const test = async (): Promise<void> => {
+    setTesting(true)
+    setTestResult(await store.testIm(draft.imBotId, draft.imTargetId))
+    setTesting(false)
+  }
+
+  if (status && !status.available) {
+    return (
+      <small className="wb-muted-note">
+        DSH-IM is not loaded in this DSH, so IM notifications are unavailable. Install and enable the DSH-IM plugin to use them;
+        the board works the same without it.
+      </small>
+    )
+  }
+
+  return (
+    <>
+      <label className="wb-check-label">
+        <input type="checkbox" checked={draft.imEnabled} onChange={(e) => set('imEnabled', e.target.checked)} />
+        Push new events to an IM chat through DSH-IM
+      </label>
+      <div className="wb-field">
+        <label>Bot</label>
+        {bots.length > 0 ? (
+          <select className="wb-input" value={draft.imBotId} onChange={(e) => { set('imBotId', e.target.value); set('imTargetId', '') }}>
+            <option value="">Choose a bot</option>
+            {bots.map((b) => <option key={b.botId} value={b.botId}>{b.channel} · {b.botId}</option>)}
+          </select>
+        ) : (
+          <input className="wb-input" value={draft.imBotId} onChange={(e) => set('imBotId', e.target.value)} placeholder="bot_..." />
+        )}
+      </div>
+      <div className="wb-field">
+        <label>Delivery target</label>
+        {bot && bot.targets.length > 0 ? (
+          <select className="wb-input" value={draft.imTargetId} onChange={(e) => set('imTargetId', e.target.value)}>
+            <option value="">Choose a target</option>
+            {bot.targets.map((t) => <option key={t.targetId} value={t.targetId}>{t.name ? `${t.name} (${t.targetId})` : t.targetId} · {t.kind}</option>)}
+          </select>
+        ) : (
+          <input className="wb-input" value={draft.imTargetId} onChange={(e) => set('imTargetId', e.target.value)} placeholder="Target ID" />
+        )}
+        <small>
+          Targets are created in Settings &gt; IM Bot &gt; bot settings &gt; New target (send the bot a message first so the chat appears there).
+        </small>
+      </div>
+      <div className="wb-field">
+        <label>Notify me about</label>
+        <label className="wb-check-label"><input type="checkbox" checked={draft.imNotifyFailures} onChange={(e) => set('imNotifyFailures', e.target.checked)} />A PR starts failing (CI, Jenkins or deployment), with the reason</label>
+        <label className="wb-check-label"><input type="checkbox" checked={draft.imNotifyAssignments} onChange={(e) => set('imNotifyAssignments', e.target.checked)} />A Jira issue is newly assigned to me</label>
+        <label className="wb-check-label"><input type="checkbox" checked={draft.imNotifyMentions} onChange={(e) => set('imNotifyMentions', e.target.checked)} />Someone mentions me in a Jira comment</label>
+        <small>Each event is sent once; events from one refresh are combined into a single message. Works while DSH is running.</small>
+      </div>
+      <div className="wb-inline">
+        <button type="button" className="wb-btn" disabled={testing || !draft.imBotId || !draft.imTargetId} onClick={() => void test()}>
+          {testing ? 'Sending...' : 'Send test message'}
+        </button>
+        {testResult ? (testResult.sent ? <span className="wb-pill ok">Sent</span> : <span className="wb-err-text">{testResult.error ?? 'Not sent'}</span>) : null}
+      </div>
+      {status?.last ? (
+        <small className="wb-muted-note">
+          Last notification {relativeTime(status.last.at)}: {status.last.ok ? `sent ${status.last.events} event(s)` : `failed (${status.last.error ?? 'unknown error'})`}
+        </small>
+      ) : null}
+      {status?.error ? <small className="wb-err-text">DSH-IM: {status.error}</small> : null}
+    </>
+  )
 }
 
 export function SettingsForm(props: { store: WorkboardStore }): JSX.Element {
@@ -850,6 +951,9 @@ export function SettingsForm(props: { store: WorkboardStore }): JSX.Element {
         <input className="wb-input" value={draft.jenkinsUrl} onChange={(e) => set('jenkinsUrl', e.target.value)} placeholder="https://jenkins.example.com" />
         <small>Used to read failed stages and console errors. Credentials are only sent to this origin. Status: {jenkinsStatus}.</small>
       </div>
+
+      <h4 style={{ marginTop: 10 }}><IconBoard size={14} />IM notifications (DSH-IM, optional)</h4>
+      <ImSettings store={store} draft={draft} set={set} />
 
       <h4 style={{ marginTop: 10 }}><IconRefresh />Refresh</h4>
       <div className="wb-inline">

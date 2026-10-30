@@ -6,9 +6,12 @@
  */
 import {
   DATA_API_PATH,
+  IM_API_PATH,
+  IM_TEST_API_PATH,
   REFRESH_API_PATH,
   SETTINGS_API_PATH,
   type DataPayload,
+  type ImStatus,
   type PublicSettings,
   type SettingsUpdate,
 } from '../shared'
@@ -146,6 +149,30 @@ export class WorkboardStore {
       this.set({ data, refreshing: false, error: undefined })
     } catch (error) {
       this.set({ refreshing: false, error: `Refresh failed: ${error instanceof Error ? error.message : String(error)}` })
+    }
+  }
+
+  /** DSH-IM status and the bots / targets available for notifications. */
+  async loadIm(): Promise<ImStatus | null> {
+    try {
+      const response = await fetch(IM_API_PATH, { cache: 'no-store' })
+      return response.ok ? ((await response.json()) as ImStatus) : null
+    } catch {
+      return null
+    }
+  }
+
+  /** Send a test message to the given (possibly unsaved) bot and target. */
+  async testIm(botId: string, targetId: string): Promise<{ sent: boolean; error?: string }> {
+    try {
+      const response = await fetch(IM_TEST_API_PATH, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ botId, targetId }),
+      })
+      return (await response.json()) as { sent: boolean; error?: string }
+    } catch (error) {
+      return { sent: false, error: error instanceof Error ? error.message : String(error) }
     }
   }
 
