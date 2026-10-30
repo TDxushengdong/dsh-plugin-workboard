@@ -8,7 +8,6 @@ import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } fr
 import {
   DEFAULT_GITHUB_QUERY,
   relativeTime,
-  splitList,
   type BuildStatus,
   type CheckItem,
   type CheckState,
@@ -56,7 +55,6 @@ export const WORKBOARD_CSS = `
 .wb-section-head.collapsed .chev{transform:rotate(-90deg)}
 .wb-section-head .wb-count{margin-left:auto}
 .wb-section-body{display:flex;flex-direction:column;gap:6px;padding-top:2px}
-.wb-subhead{font-size:11px;font-weight:600;color:var(--wb-muted);padding:4px 4px 0;text-transform:uppercase;letter-spacing:.04em}
 .wb-card{display:flex;flex-direction:column;gap:6px;padding:10px 11px;border-radius:11px;background:var(--dsw-alias-bg-layer-1,#fff);border:1px solid var(--dsw-alias-border-l2,#e1e4e8);box-shadow:0 1px 2px rgba(0,0,0,.04);min-width:0}
 .wb-card:hover{border-color:var(--dsw-alias-border-l3,#b9bfc8)}
 .wb-card.hl{outline:2px solid var(--dsw-alias-brand-primary,#3b6ef6);outline-offset:1px}
@@ -328,12 +326,7 @@ function Board(props: { store: WorkboardStore }): JSX.Element {
   })
 
   const support = issues.filter((i) => i.bucket === 'support')
-  const separate = splitList(settings?.separateProjects ?? '').map((p) => p.toUpperCase())
-  const assigned = issues.filter((i) => i.bucket === 'assigned' && !separate.includes(i.project.toUpperCase()))
-  const separateGroups = separate
-    .map((project) => ({ project, items: issues.filter((i) => i.bucket === 'assigned' && i.project.toUpperCase() === project) }))
-    .filter((g) => g.items.length > 0)
-  const assignedCount = assigned.length + separateGroups.reduce((n, g) => n + g.items.length, 0)
+  const assigned = issues.filter((i) => i.bucket === 'assigned')
 
   const prGroups: Array<{ label: string; items: PullRequest[] }> = [
     { label: 'Failing', items: prs.filter((pr) => pr.overall === 'failure') },
@@ -386,18 +379,11 @@ function Board(props: { store: WorkboardStore }): JSX.Element {
                 ))}
                 {support.length === 0 ? <div className="wb-empty">Nothing assigned to you</div> : null}
               </Section>
-              <Section title="Assigned to me by others" count={assignedCount}>
+              <Section title="Assigned to me by others" count={assigned.length}>
                 {assigned.map((issue) => (
                   <IssueRow key={issue.key} issue={issue} prs={prsByKey.get(issue.key) ?? []} highlight={highlight === issue.key} now={now} showReporter />
                 ))}
-                {separateGroups.map((group) => (
-                  <Section key={group.project} title={<span className="wb-subhead">{group.project}</span>} count={group.items.length} defaultOpen={false}>
-                    {group.items.map((issue) => (
-                      <IssueRow key={issue.key} issue={issue} prs={prsByKey.get(issue.key) ?? []} highlight={highlight === issue.key} now={now} showReporter />
-                    ))}
-                  </Section>
-                ))}
-                {assignedCount === 0 ? <div className="wb-empty">Nothing new</div> : null}
+                {assigned.length === 0 ? <div className="wb-empty">Nothing new</div> : null}
               </Section>
               <Section title="Mentions" count={mentions.length}>
                 {jira?.mentionError ? <div className="wb-banner err">Mentions unavailable: {jira.mentionError}</div> : null}
@@ -653,7 +639,7 @@ function PrCard(props: {
 /* ─────────────────────────── Settings ─────────────────────────── */
 
 type Draft = Pick<PublicSettings,
-  'jiraBaseUrl' | 'jiraEmail' | 'supportIssueTypes' | 'excludedLabels' | 'separateProjects' | 'windowDays' |
+  'jiraBaseUrl' | 'jiraEmail' | 'supportIssueTypes' | 'excludedLabels' | 'excludedProjects' | 'windowDays' |
   'githubQuery' | 'jenkinsUrl' | 'autoRefresh' | 'refreshMinutes'>
 
 function draftFrom(settings: PublicSettings | undefined): Draft {
@@ -662,7 +648,7 @@ function draftFrom(settings: PublicSettings | undefined): Draft {
     jiraEmail: settings?.jiraEmail ?? '',
     supportIssueTypes: settings?.supportIssueTypes ?? 'Bug',
     excludedLabels: settings?.excludedLabels ?? '',
-    separateProjects: settings?.separateProjects ?? '',
+    excludedProjects: settings?.excludedProjects ?? '',
     windowDays: settings?.windowDays ?? 14,
     githubQuery: settings?.githubQuery ?? DEFAULT_GITHUB_QUERY,
     jenkinsUrl: settings?.jenkinsUrl ?? '',
@@ -765,9 +751,9 @@ export function SettingsForm(props: { store: WorkboardStore }): JSX.Element {
         <small>Issues with any of these labels are hidden everywhere (useful for automation-generated tickets).</small>
       </div>
       <div className="wb-field">
-        <label>Separate groups</label>
-        <input className="wb-input" value={draft.separateProjects} onChange={(e) => set('separateProjects', e.target.value)} placeholder="Project keys, e.g. OPS, CHG" />
-        <small>Assigned issues from these projects are collapsed into their own group.</small>
+        <label>Ignored projects</label>
+        <input className="wb-input" value={draft.excludedProjects} onChange={(e) => set('excludedProjects', e.target.value)} placeholder="Project keys, e.g. OPS, CHG" />
+        <small>Issues and mentions from these Jira projects are hidden everywhere.</small>
       </div>
 
       <h4 style={{ marginTop: 10 }}><IconPr />GitHub</h4>

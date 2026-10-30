@@ -28,8 +28,8 @@ export interface WorkboardSettings {
   supportIssueTypes: string
   /** Comma-separated labels whose issues are ignored everywhere (e.g. automation noise). */
   excludedLabels: string
-  /** Comma-separated project keys listed in their own collapsed group under "Assigned to me". */
-  separateProjects: string
+  /** Comma-separated Jira project keys that are hidden everywhere (e.g. change-control projects). */
+  excludedProjects: string
   /**
    * Time window in days (1-90, default 14 = one two-week sprint) applied to everything on the board:
    * Jira issues and mentions must have activity inside it, PRs must have been updated inside it.
@@ -63,7 +63,7 @@ export const DEFAULT_SETTINGS: WorkboardSettings = {
   jiraEmail: '',
   supportIssueTypes: 'Bug',
   excludedLabels: '',
-  separateProjects: '',
+  excludedProjects: '',
   windowDays: 14,
   githubQuery: DEFAULT_GITHUB_QUERY,
   jenkinsUrl: '',
@@ -256,7 +256,7 @@ export function normalizeSettings(raw: unknown): WorkboardSettings {
     jiraEmail: str(input.jiraEmail, d.jiraEmail),
     supportIssueTypes: normalizeList(input.supportIssueTypes, d.supportIssueTypes) || d.supportIssueTypes,
     excludedLabels: normalizeList(input.excludedLabels, d.excludedLabels),
-    separateProjects: normalizeList(input.separateProjects, d.separateProjects, true),
+    excludedProjects: normalizeList(input.excludedProjects, d.excludedProjects, true),
     windowDays: int(input.windowDays, d.windowDays, 1, 90),
     githubQuery: str(input.githubQuery, d.githubQuery) || d.githubQuery,
     jenkinsUrl: url(input.jenkinsUrl),

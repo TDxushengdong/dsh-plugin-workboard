@@ -117,7 +117,10 @@ export async function fetchJira(
 
   const types = splitList(settings.supportIssueTypes).map(quote).join(', ')
   const labels = splitList(settings.excludedLabels)
-  const labelClause = labels.length ? ` AND (labels is EMPTY OR labels not in (${labels.map(quote).join(', ')}))` : ''
+  const projects = splitList(settings.excludedProjects)
+  const labelClause =
+    (labels.length ? ` AND (labels is EMPTY OR labels not in (${labels.map(quote).join(', ')}))` : '') +
+    (projects.length ? ` AND project not in (${projects.map(quote).join(', ')})` : '')
 
   // Only issues with activity inside the window; finished ones stay only if they were finished inside it.
   const days = settings.windowDays

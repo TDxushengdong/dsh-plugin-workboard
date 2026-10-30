@@ -8,9 +8,9 @@ A DSH plugin that puts **my Jira issues** and **my GitHub pull requests (CI / re
 - Full-screen board (press Esc to close)
   - **Jira** (left), three collapsible lists:
     - *Support tickets & bugs* assigned to me (issue types are configurable)
-    - *Assigned to me by others* (reporter is someone else); selected projects are collapsed into their own group
+    - *Assigned to me by others* (reporter is someone else)
     - *Mentions*: recent comments that @mention me (real mention nodes only; my own and app/bot comments are skipped)
-    - Epics, canceled issues and issues with ignored labels are hidden
+    - Epics, canceled issues and issues from ignored projects or with ignored labels are hidden
   - **My pull requests** (right), open and merged, grouped as Failing / Running / Open / Merged:
     - labels, review decision, conflicts, behind-base
     - pipeline: GitHub checks -> Jenkins builds (e.g. branch / pr-merge) -> deployments per environment (dev / qa / stg / prd, grouped from GitHub Deployments)
@@ -21,7 +21,7 @@ A DSH plugin that puts **my Jira issues** and **my GitHub pull requests (CI / re
   - Jira keys found in PR titles or branch names (e.g. `PROJ-123`) link PRs and issues
   - Text filter and a "Needs attention" toggle
 - Settings (gear icon on the board, or Settings > Workboard): Jira site / email / token, support issue types, ignored labels,
-  separate groups; time window (default 14 days); GitHub query, token; Jenkins URL; auto refresh
+  ignored projects; time window (default 14 days); GitHub query, token; Jenkins URL; auto refresh
 
 ## HTTP API (same origin, served by the host half)
 
