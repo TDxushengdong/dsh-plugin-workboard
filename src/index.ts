@@ -1,0 +1,604 @@
+/**
+ * @dsh-external/dsh-plugin-workboard — host half (data fetching, scheduled refresh, same-origin HTTP API).
+ *
+ *   - Jira Cloud: POST /rest/api/3/search/jql (Basic auth: email + API token).
+ *   - GitHub: GraphQL search (token precedence: settings token -> GITHUB_TOKEN/GH_TOKEN -> `gh auth token`).
+ *
+ * When a source fails, the previous data is kept and the error is reported, so the board stays usable.
+ */
+import { execFile } from 'node:child_process'
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { Context } from '@deepseek-ai/cordis'
+import {
+  DATA_API_PATH,
+  PLUGIN_ID,
+  REFRESH_API_PATH,
+  SETTINGS_API_PATH,
+  extractJiraKeys,
+  normalizeSettings,
+  type CheckItem,
+  type CheckState,
+  type CiState,
+  type DataPayload,
+  type JiraIssue,
+  type PublicSettings,
+  type PullRequest,
+  type SettingsUpdate,
+  type StatusCategory,
+  type WorkboardSettings,
+  type WorkboardSnapshot,
+} from './shared.js'
+
+export const name = PLUGIN_ID
+export const inject = ['webServer']
+
+interface StoredSettings extends WorkboardSettings {
+  jiraToken?: string
+  githubToken?: string
+}
+
+const USER_AGENT = 'dsh-plugin-workboard (DSH plugin)'
+
+/* ─────────────────────────── Utilities ─────────────────────────── */
+
+let logger: ((line: string) => void) | null = null
+function log(message: string): void {
+  logger?.(message)
+}
+
+function errorText(error: unknown): string {
+  if (error instanceof Error) return error.name === 'AbortError' ? 'Request timed out' : error.message
+  return String(error).slice(0, 300)
+}
+
+async function fetchJson<T>(url: string, init: RequestInit, timeoutMs = 30_000): Promise<T> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const response = await fetch(url, {
+      ...init,
+      headers: { 'user-agent': USER_AGENT, accept: 'application/json', ...(init.headers ?? {}) },
+      signal: controller.signal,
+    })
+    const text = await response.text()
+    if (!response.ok) {
+      let detail = text.slice(0, 300)
+      try {
+        const body = JSON.parse(text) as { errorMessages?: string[]; message?: string; errors?: unknown }
+        detail = body.errorMessages?.join('; ') || body.message || JSON.stringify(body.errors ?? body).slice(0, 300)
+      } catch {
+        /* non-JSON error body */
+      }
+      const error = new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ''}`) as Error & { status?: number }
+      error.status = response.status
+      throw error
+    }
+    return JSON.parse(text) as T
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/* ─────────────────────────── Jira ─────────────────────────── */
+
+interface JiraSearchResponse {
+  issues?: Array<{
+    key: string
+    fields: {
+      summary?: string
+      updated?: string
+      status?: { name?: string; statusCategory?: { key?: string } }
+      issuetype?: { name?: string; iconUrl?: string }
+      priority?: { name?: string; iconUrl?: string }
+      project?: { key?: string; name?: string }
+      customfield_10020?: Array<{ name?: string; state?: string }> | null
+    }
+  }>
+  total?: number
+}
+
+const JIRA_FIELDS = ['summary', 'status', 'issuetype', 'priority', 'project', 'updated', 'customfield_10020']
+
+async function fetchJira(settings: StoredSettings): Promise<{ items: JiraIssue[]; total?: number }> {
+  const base = settings.jiraBaseUrl
+  const auth = Buffer.from(`${settings.jiraEmail}:${settings.jiraToken}`).toString('base64')
+  const headers = { authorization: `Basic ${auth}`, 'content-type': 'application/json' }
+  // With bad credentials Jira treats the request as anonymous and returns 200 with no issues,
+  // so verify the identity explicitly first.
+  try {
+    await fetchJson<{ accountId?: string }>(`${base}/rest/api/3/myself`, { method: 'GET', headers }, 20_000)
+  } catch (error) {
+    const status = (error as { status?: number }).status
+    if (status === 401 || status === 403) throw new Error(`Jira authentication failed (HTTP ${status}): check the email and API token`)
+    throw error
+  }
+  let data: JiraSearchResponse
+  try {
+    // Enhanced search endpoint (the legacy /rest/api/3/search is being retired on Cloud).
+    data = await fetchJson<JiraSearchResponse>(`${base}/rest/api/3/search/jql`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ jql: settings.jql, maxResults: 100, fields: JIRA_FIELDS }),
+    })
+  } catch (error) {
+    const status = (error as { status?: number }).status
+    if (status !== 404 && status !== 405) throw error
+    const query = new URLSearchParams({ jql: settings.jql, maxResults: '100', fields: JIRA_FIELDS.join(',') })
+    data = await fetchJson<JiraSearchResponse>(`${base}/rest/api/3/search?${query}`, { method: 'GET', headers })
+  }
+  const items: JiraIssue[] = (data.issues ?? []).map((issue) => {
+    const f = issue.fields ?? {}
+    const cat = f.status?.statusCategory?.key
+    const statusCategory: StatusCategory = cat === 'done' ? 'done' : cat === 'indeterminate' ? 'indeterminate' : 'new'
+    const sprints = Array.isArray(f.customfield_10020) ? f.customfield_10020 : []
+    const sprint = sprints.find((s) => s?.state === 'active') ?? sprints[sprints.length - 1]
+    return {
+      key: issue.key,
+      url: `${base}/browse/${issue.key}`,
+      summary: f.summary ?? '',
+      status: f.status?.name ?? 'Unknown',
+      statusCategory,
+      issueType: f.issuetype?.name ?? '',
+      issueTypeIcon: f.issuetype?.iconUrl,
+      priority: f.priority?.name,
+      priorityIcon: f.priority?.iconUrl,
+      project: f.project?.key ?? issue.key.split('-')[0],
+      sprint: sprint?.name,
+      updated: f.updated ?? '',
+    }
+  })
+  return { items, total: data.total }
+}
+
+/* ─────────────────────────── GitHub ─────────────────────────── */
+
+const GH_CANDIDATES = ['gh', '/opt/homebrew/bin/gh', '/usr/local/bin/gh', '/usr/bin/gh']
+let ghTokenCache: string | null = null
+
+function ghAuthToken(): Promise<string | null> {
+  return new Promise((resolve) => {
+    const tryAt = (index: number): void => {
+      if (index >= GH_CANDIDATES.length) {
+        resolve(null)
+        return
+      }
+      execFile(GH_CANDIDATES[index], ['auth', 'token', '--hostname', 'github.com'], { timeout: 10_000 }, (error, stdout) => {
+        const token = String(stdout ?? '').trim()
+        if (!error && token) resolve(token)
+        else tryAt(index + 1)
+      })
+    }
+    tryAt(0)
+  })
+}
+
+async function resolveGithubToken(settings: StoredSettings, fresh = false): Promise<{ token: string; source: string } | null> {
+  if (settings.githubToken) return { token: settings.githubToken, source: 'settings token' }
+  const env = process.env.GITHUB_TOKEN || process.env.GH_TOKEN
+  if (env) return { token: env, source: 'environment variable' }
+  if (fresh || !ghTokenCache) ghTokenCache = await ghAuthToken()
+  return ghTokenCache ? { token: ghTokenCache, source: 'gh CLI login' } : null
+}
+
+const PR_QUERY = `
+query Workboard($q: String!) {
+  viewer { login }
+  search(query: $q, type: ISSUE, first: 40) {
+    issueCount
+    nodes {
+      ... on PullRequest {
+        id number title url isDraft createdAt updatedAt headRefName
+        reviewDecision mergeable mergeStateStatus additions deletions
+        repository { nameWithOwner }
+        comments { totalCount }
+        reviews(states: APPROVED) { totalCount }
+        commits(last: 1) {
+          nodes { commit { statusCheckRollup {
+            state
+            contexts(first: 80) {
+              nodes {
+                __typename
+                ... on CheckRun { name status conclusion detailsUrl checkSuite { workflowRun { workflow { name } } } }
+                ... on StatusContext { context state targetUrl }
+              }
+            }
+          } } }
+        }
+      }
+    }
+  }
+}`
+
+interface GqlContext {
+  __typename: 'CheckRun' | 'StatusContext'
+  name?: string
+  status?: string
+  conclusion?: string | null
+  detailsUrl?: string
+  checkSuite?: { workflowRun?: { workflow?: { name?: string } } | null } | null
+  context?: string
+  state?: string
+  targetUrl?: string
+}
+
+interface GqlPr {
+  id?: string
+  number: number
+  title: string
+  url: string
+  isDraft: boolean
+  createdAt: string
+  updatedAt: string
+  headRefName: string
+  reviewDecision: string | null
+  mergeable: string
+  mergeStateStatus?: string
+  additions: number
+  deletions: number
+  repository: { nameWithOwner: string }
+  comments: { totalCount: number }
+  reviews: { totalCount: number }
+  commits: { nodes: Array<{ commit: { statusCheckRollup: { state: string; contexts: { nodes: GqlContext[] } } | null } }> }
+}
+
+interface GqlResponse {
+  data?: { viewer: { login: string }; search: { issueCount: number; nodes: Array<GqlPr | Record<string, never>> } }
+  errors?: Array<{ message: string; type?: string }>
+}
+
+function checkState(ctx: GqlContext): CheckState {
+  if (ctx.__typename === 'StatusContext') {
+    switch (ctx.state) {
+      case 'SUCCESS': return 'success'
+      case 'FAILURE': return 'failure'
+      case 'ERROR': return 'error'
+      default: return 'pending'
+    }
+  }
+  if (ctx.status !== 'COMPLETED') return 'pending'
+  switch (ctx.conclusion) {
+    case 'SUCCESS': return 'success'
+    case 'FAILURE':
+    case 'TIMED_OUT':
+    case 'STARTUP_FAILURE':
+    case 'ACTION_REQUIRED': return 'failure'
+    case 'CANCELLED': return 'error'
+    case 'SKIPPED': return 'skipped'
+    default: return 'neutral'
+  }
+}
+
+function rollupState(state: string | undefined): CiState {
+  switch (state) {
+    case 'SUCCESS': return 'success'
+    case 'FAILURE':
+    case 'ERROR': return 'failure'
+    case 'PENDING':
+    case 'EXPECTED': return 'pending'
+    default: return 'none'
+  }
+}
+
+const CHECK_ORDER: Record<CheckState, number> = { failure: 0, error: 1, pending: 2, success: 3, neutral: 4, skipped: 5 }
+
+async function fetchGithub(settings: StoredSettings): Promise<{ items: PullRequest[]; total: number; login: string; tokenSource: string }> {
+  let auth = await resolveGithubToken(settings)
+  if (!auth) throw new Error('No GitHub token found: run `gh auth login` or set a Personal Access Token in settings')
+  const run = (token: string): Promise<GqlResponse> =>
+    fetchJson<GqlResponse>('https://api.github.com/graphql', {
+      method: 'POST',
+      headers: { authorization: `bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ query: PR_QUERY, variables: { q: settings.githubQuery } }),
+    }, 45_000)
+  let response: GqlResponse | undefined
+  for (let attempt = 0; response === undefined; attempt += 1) {
+    try {
+      response = await run(auth.token)
+    } catch (error) {
+      const status = (error as { status?: number }).status ?? 0
+      if (status === 401 && auth.source === 'gh CLI login' && attempt === 0) {
+        // The gh token may have been rotated: read it again and retry once.
+        auth = (await resolveGithubToken(settings, true)) ?? auth
+        continue
+      }
+      // GraphQL occasionally returns 502/503/504 for heavy queries: retry twice with backoff.
+      if (status >= 500 && attempt < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 2000 * (attempt + 1)))
+        continue
+      }
+      if (status >= 500) throw new Error(`GitHub is temporarily unavailable (HTTP ${status}); will retry automatically`)
+      throw error
+    }
+  }
+  if (!response.data) throw new Error(response.errors?.map((e) => e.message).join('; ') || 'GitHub GraphQL returned no data')
+  if (response.errors?.length) log(`GitHub GraphQL partial errors: ${response.errors.map((e) => e.message).join('; ')}`)
+
+  const items: PullRequest[] = []
+  for (const node of response.data.search.nodes) {
+    if (!node || !('number' in node)) continue
+    const pr = node as GqlPr
+    const rollup = pr.commits?.nodes?.[0]?.commit?.statusCheckRollup ?? null
+    const checks: CheckItem[] = (rollup?.contexts?.nodes ?? []).map((ctx) => {
+      const workflow = ctx.checkSuite?.workflowRun?.workflow?.name
+      const base = ctx.__typename === 'StatusContext' ? ctx.context ?? 'status' : ctx.name ?? 'check'
+      return {
+        name: workflow && workflow !== base ? `${workflow} / ${base}` : base,
+        state: checkState(ctx),
+        url: ctx.__typename === 'StatusContext' ? ctx.targetUrl ?? undefined : ctx.detailsUrl ?? undefined,
+      }
+    })
+    checks.sort((a, b) => CHECK_ORDER[a.state] - CHECK_ORDER[b.state] || a.name.localeCompare(b.name))
+    items.push({
+      id: pr.id ?? `${pr.repository.nameWithOwner}#${pr.number}`,
+      number: pr.number,
+      title: pr.title,
+      url: pr.url,
+      repo: pr.repository.nameWithOwner,
+      branch: pr.headRefName,
+      isDraft: pr.isDraft,
+      reviewDecision: pr.reviewDecision,
+      mergeable: pr.mergeable,
+      mergeStateStatus: pr.mergeStateStatus,
+      ciState: rollupState(rollup?.state),
+      checks,
+      approvals: pr.reviews?.totalCount ?? 0,
+      comments: pr.comments?.totalCount ?? 0,
+      additions: pr.additions,
+      deletions: pr.deletions,
+      createdAt: pr.createdAt,
+      updatedAt: pr.updatedAt,
+      jiraKeys: extractJiraKeys(pr.title, pr.headRefName),
+    })
+  }
+  return { items, total: response.data.search.issueCount, login: response.data.viewer.login, tokenSource: auth.source }
+}
+
+/* ─────────────────────────── Plugin ─────────────────────────── */
+
+export function apply(ctx: Context): void {
+  const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')
+  const pluginDir = join(dshHome, 'plugins', 'dsh-plugin-workboard')
+  const dataFile = join(pluginDir, 'data.json')
+  const settingsFile = join(pluginDir, 'settings.json')
+  const logFile = join(dshHome, 'super-injector', 'dsh-plugin-workboard.log')
+
+  logger = (line: string): void => {
+    try {
+      mkdirSync(dirname(logFile), { recursive: true })
+      appendFileSync(logFile, `[${new Date().toISOString()}] ${line}\n`)
+    } catch {
+      /* logging failures must not break the main flow */
+    }
+    ctx.logger?.info?.(`[${PLUGIN_ID}] ${line}`)
+  }
+
+  const readSettings = (): StoredSettings => {
+    try {
+      const raw = JSON.parse(readFileSync(settingsFile, 'utf8')) as Record<string, unknown>
+      return {
+        ...normalizeSettings(raw),
+        jiraToken: typeof raw.jiraToken === 'string' && raw.jiraToken ? raw.jiraToken : undefined,
+        githubToken: typeof raw.githubToken === 'string' && raw.githubToken ? raw.githubToken : undefined,
+      }
+    } catch {
+      return normalizeSettings({})
+    }
+  }
+
+  const writeSettings = (value: StoredSettings): void => {
+    mkdirSync(pluginDir, { recursive: true })
+    const tmp = `${settingsFile}.tmp`
+    writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+    renameSync(tmp, settingsFile)
+    try {
+      chmodSync(settingsFile, 0o600)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const readSnapshot = (): WorkboardSnapshot | null => {
+    try {
+      const parsed = JSON.parse(readFileSync(dataFile, 'utf8')) as WorkboardSnapshot
+      return parsed?.version === 1 && parsed.jira && parsed.github ? parsed : null
+    } catch {
+      return null
+    }
+  }
+
+  const writeSnapshot = (value: WorkboardSnapshot): void => {
+    try {
+      mkdirSync(pluginDir, { recursive: true })
+      const tmp = `${dataFile}.tmp`
+      writeFileSync(tmp, JSON.stringify(value), 'utf8')
+      renameSync(tmp, dataFile)
+    } catch (error) {
+      log(`Failed to write snapshot: ${errorText(error)}`)
+    }
+  }
+
+  let settings = readSettings()
+  let snapshot = readSnapshot()
+  let refreshing: Promise<void> | null = null
+
+  const jiraConfigured = (): boolean => Boolean(settings.jiraBaseUrl && settings.jiraEmail && settings.jiraToken)
+
+  const publicSettings = (): PublicSettings => {
+    const { jiraToken, githubToken, ...rest } = settings
+    return { ...rest, hasJiraToken: Boolean(jiraToken), hasGithubToken: Boolean(githubToken) }
+  }
+
+  const refresh = (): Promise<void> => {
+    if (refreshing) return refreshing
+    refreshing = (async () => {
+      const started = Date.now()
+      const prev = snapshot
+      const now = new Date().toISOString()
+      const current = settings
+      const [jira, github] = await Promise.allSettled([
+        jiraConfigured() ? fetchJira(current) : Promise.reject(new Error('Jira is not configured (site, email or API token missing)')),
+        fetchGithub(current),
+      ])
+      const next: WorkboardSnapshot = {
+        version: 1,
+        generatedAt: now,
+        jira: jira.status === 'fulfilled'
+          ? { ok: true, items: jira.value.items, total: jira.value.total, fetchedAt: now, configured: true }
+          : {
+            ok: false,
+            items: prev?.jira.items ?? [],
+            fetchedAt: prev?.jira.fetchedAt,
+            error: errorText(jira.reason),
+            configured: jiraConfigured(),
+          },
+        github: github.status === 'fulfilled'
+          ? {
+            ok: true,
+            items: github.value.items,
+            total: github.value.total,
+            fetchedAt: now,
+            login: github.value.login,
+            tokenSource: github.value.tokenSource,
+          }
+          : {
+            ok: false,
+            items: prev?.github.items ?? [],
+            fetchedAt: prev?.github.fetchedAt,
+            login: prev?.github.login,
+            error: errorText(github.reason),
+          },
+      }
+      snapshot = next
+      writeSnapshot(next)
+      log(
+        `Refresh done (${Date.now() - started}ms): Jira ${next.jira.ok ? `${next.jira.items.length} issues` : `failed - ${next.jira.error}`}; ` +
+        `GitHub ${next.github.ok ? `${next.github.items.length} PRs` : `failed - ${next.github.error}`}`,
+      )
+    })().finally(() => {
+      refreshing = null
+    })
+    return refreshing
+  }
+
+  const payload = (): DataPayload => ({ snapshot, refreshing: refreshing !== null, settings: publicSettings() })
+
+  /* ─────────── HTTP API ─────────── */
+
+  ctx.inject(['webServer'], (httpCtx) => {
+    const web = (httpCtx as typeof httpCtx & {
+      webServer: { register: (route: {
+        kind: 'exact'
+        path: string
+        handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
+      }) => () => void }
+    }).webServer
+
+    httpCtx.effect(() => {
+      const disposers: Array<() => void> = []
+      disposers.push(web.register({
+        kind: 'exact',
+        path: DATA_API_PATH,
+        handler: (_req, res) => sendJson(res, 200, payload()),
+      }))
+      disposers.push(web.register({
+        kind: 'exact',
+        path: SETTINGS_API_PATH,
+        handler: async (req, res) => {
+          if (req.method === 'GET') {
+            sendJson(res, 200, publicSettings())
+            return
+          }
+          if (req.method !== 'PUT') {
+            res.setHeader('allow', 'GET, PUT')
+            sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' })
+            return
+          }
+          try {
+            const update = JSON.parse(await readBody(req, 64 * 1024)) as SettingsUpdate
+            const merged: StoredSettings = {
+              ...normalizeSettings({ ...settings, ...update }),
+              jiraToken: update.clearJiraToken ? undefined : update.jiraToken?.trim() || settings.jiraToken,
+              githubToken: update.clearGithubToken ? undefined : update.githubToken?.trim() || settings.githubToken,
+            }
+            const sourcesChanged =
+              merged.jiraBaseUrl !== settings.jiraBaseUrl || merged.jiraEmail !== settings.jiraEmail ||
+              merged.jql !== settings.jql || merged.githubQuery !== settings.githubQuery ||
+              merged.jiraToken !== settings.jiraToken || merged.githubToken !== settings.githubToken
+            settings = merged
+            writeSettings(merged)
+            if (sourcesChanged) void refresh()
+            sendJson(res, 200, publicSettings())
+          } catch (error) {
+            sendJson(res, 400, { error: 'INVALID_SETTINGS', message: errorText(error) })
+          }
+        },
+      }))
+      disposers.push(web.register({
+        kind: 'exact',
+        path: REFRESH_API_PATH,
+        handler: async (req, res) => {
+          if (req.method !== 'POST') {
+            res.setHeader('allow', 'POST')
+            sendJson(res, 405, { error: 'METHOD_NOT_ALLOWED' })
+            return
+          }
+          // Wait for this refresh to finish and return the latest data (no client polling needed).
+          await refresh()
+          sendJson(res, 200, payload())
+        },
+      }))
+      return () => {
+        for (const dispose of disposers) dispose()
+      }
+    }, `${PLUGIN_ID}: http api`)
+  })
+
+  /* ─────────── Scheduled refresh ─────────── */
+
+  ctx.effect(() => {
+    const tick = (): void => {
+      if (!settings.autoRefresh || refreshing) return
+      const last = snapshot ? Date.parse(snapshot.generatedAt) : 0
+      if (Date.now() - last >= settings.refreshMinutes * 60_000) void refresh()
+    }
+    tick()
+    const timer = setInterval(tick, 60_000)
+    timer.unref?.()
+    return () => clearInterval(timer)
+  }, `${PLUGIN_ID}: scheduler`)
+
+  log(`host half started (jira=${jiraConfigured() ? 'configured' : 'not configured'}, refreshMinutes=${settings.refreshMinutes})`)
+}
+
+/* ─────────────────────────── HTTP helpers ─────────────────────────── */
+
+function readBody(req: IncomingMessage, limit: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > limit) {
+        reject(new Error('Request body too large'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    req.on('error', reject)
+  })
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(text),
+    'cache-control': 'no-store',
+  })
+  res.end(text)
+}

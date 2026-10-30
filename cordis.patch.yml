@@ -1,0 +1,6 @@
+# @dsh-external/dsh-plugin-workboard — DSH bundle patch.
+# Host half: periodically fetches Jira issues and GitHub PRs (with CI checks) and serves them over a same-origin HTTP API.
+# Client half: sidebar "Workboard" entry, full-screen board and a settings section.
+- insert:
+    - id: dsh-plugin-workboard
+      name: '@dsh-external/dsh-plugin-workboard'
