@@ -106,6 +106,22 @@ func parseDate(_ value: String) -> Date? {
     return ISO8601DateFormatter().date(from: value)
 }
 
+/// Append one line to ~/Library/Logs/WorkboardPet.log (kept under ~200 KB).
+func petLog(_ message: String) {
+    let path = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/WorkboardPet.log")
+    let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)\n"
+    if let attrs = try? FileManager.default.attributesOfItem(atPath: path), (attrs[.size] as? Int ?? 0) > 200_000 {
+        try? FileManager.default.removeItem(atPath: path)
+    }
+    if let handle = FileHandle(forWritingAtPath: path) {
+        handle.seekToEndOfFile()
+        handle.write(Data(line.utf8))
+        try? handle.close()
+    } else {
+        try? line.write(toFile: path, atomically: true, encoding: .utf8)
+    }
+}
+
 func clip(_ text: String, _ max: Int) -> String {
     let flat = text.replacingOccurrences(of: "\n", with: " ")
     return flat.count > max ? String(flat.prefix(max - 1)) + "…" : flat
@@ -754,6 +770,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         loadConfig()
+        petLog("started (window origin will be restored if it is on a connected screen)")
         if let images = config?.moodImages { stickers = StickerArt(paths: images) }
         if stickers == nil, let path = config?.iconPath { silhouette = SilhouetteArt(path: path) }
         buildWindows()
@@ -835,8 +852,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.state.lastError = nil
                     self.state.initializeIfNeeded()
                     self.announce()
+                    let failing = self.state.failingPRs.map { "\(self.repoShort($0.repo))#\($0.number)" }.joined(separator: ",")
+                    petLog("refresh ok: mood=\(self.state.mood) failing=[\(failing)] unread-failing=\(self.state.unacknowledgedFailing.count) " +
+                           "new-issues=\(self.state.newIssues.count) new-mentions=\(self.state.newMentions.count) " +
+                           "jira=\(snapshot.jira?.ok == true ? "ok" : (snapshot.jira?.error ?? "missing")) github=\(snapshot.github?.ok == true ? "ok" : (snapshot.github?.error ?? "missing"))")
                 case .failure(let error):
                     self.state.lastError = error.localizedDescription
+                    petLog("refresh failed: \(error.localizedDescription)")
                 }
                 self.petView.toolTip = self.summaryLine()
                 self.petView.needsDisplay = true
@@ -919,6 +941,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func showBubble(_ text: String, tint: NSColor, key: String) {
         guard key != lastBubbleKey else { return }
         lastBubbleKey = key
+        petLog("bubble: \(text.replacingOccurrences(of: "\n", with: " | "))")
         bubbleView.text = text
         bubbleView.tint = tint
         let size = BubbleView.size(for: text)

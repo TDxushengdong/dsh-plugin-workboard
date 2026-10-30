@@ -116,4 +116,6 @@ pet/install.sh --dsh-home <DSH home>  # builds the app (needs Xcode command line
 pet/uninstall.sh                     # removes it again
 ```
 
+The pet logs each refresh and bubble to `~/Library/Logs/WorkboardPet.log`.
+
 `node lib/cli.js --dsh-home <dir>` can also be used on its own: it prints a JSON summary (no tokens) of the board.
