@@ -60,6 +60,9 @@ export const WORKBOARD_CSS = `
 .wb-card.hl{outline:2px solid var(--dsw-alias-brand-primary,#3b6ef6);outline-offset:1px}
 .wb-card.fail{border-left:3px solid var(--wb-fail)}
 .wb-card.compact{padding:8px 10px;gap:4px}
+.wb-card.done{opacity:.55}
+.wb-card.done:hover{opacity:.85}
+.wb-done-note{font-weight:500;font-size:11px;color:var(--wb-muted)}
 .wb-pr-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(400px,1fr));gap:10px;align-items:start}
 .wb-row{display:flex;align-items:center;gap:6px;min-width:0}
 .wb-key{font-size:11.5px;font-weight:650;color:var(--wb-muted);text-decoration:none;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -376,8 +379,15 @@ function Board(props: { store: WorkboardStore }): JSX.Element {
     return matches(filter, pr.title, pr.repo, pr.branch, String(pr.number), ...pr.jiraKeys, ...pr.labels.map((l) => l.name))
   })
 
-  const support = issues.filter((i) => i.bucket === 'support')
-  const assigned = issues.filter((i) => i.bucket === 'assigned')
+  // Unfinished first; finished ones (still inside the time window) sink to the bottom.
+  const byOpenFirst = (a: JiraIssue, b: JiraIssue): number =>
+    Number(a.statusCategory === 'done') - Number(b.statusCategory === 'done')
+  const support = issues.filter((i) => i.bucket === 'support').sort(byOpenFirst)
+  const assigned = issues.filter((i) => i.bucket === 'assigned').sort(byOpenFirst)
+  const doneNote = (list: JiraIssue[]): ReactNode => {
+    const done = list.filter((i) => i.statusCategory === 'done').length
+    return done > 0 ? <span className="wb-done-note">{done} done</span> : null
+  }
 
   const prGroups: Array<{ label: string; items: PullRequest[] }> = [
     { label: 'Failing', items: prs.filter((pr) => pr.overall === 'failure') },
@@ -424,13 +434,13 @@ function Board(props: { store: WorkboardStore }): JSX.Element {
             </div>
             <div className="wb-scroll">
               <JiraBanner store={store} jira={jira} settings={settings} />
-              <Section id="jira-support" title="Support tickets & bugs" count={support.length} hot>
+              <Section id="jira-support" title={<>Support tickets & bugs{doneNote(support)}</>} count={support.length}>
                 {support.map((issue) => (
                   <IssueRow key={issue.key} issue={issue} prs={prsByKey.get(issue.key) ?? []} highlight={highlight === issue.key} now={now} />
                 ))}
                 {support.length === 0 ? <div className="wb-empty">Nothing assigned to you</div> : null}
               </Section>
-              <Section id="jira-assigned" title="Assigned to me by others" count={assigned.length}>
+              <Section id="jira-assigned" title={<>Assigned to me by others{doneNote(assigned)}</>} count={assigned.length}>
                 {assigned.map((issue) => (
                   <IssueRow key={issue.key} issue={issue} prs={prsByKey.get(issue.key) ?? []} highlight={highlight === issue.key} now={now} showReporter />
                 ))}
@@ -513,7 +523,7 @@ function IssueRow(props: { issue: JiraIssue; prs: PullRequest[]; highlight: bool
   const { issue, prs } = props
   const failing = prs.some((pr) => pr.overall === 'failure')
   return (
-    <article id={`wb-issue-${issue.key}`} className={`wb-card compact${props.highlight ? ' hl' : ''}${failing ? ' fail' : ''}`}>
+    <article id={`wb-issue-${issue.key}`} className={`wb-card compact${props.highlight ? ' hl' : ''}${failing ? ' fail' : ''}${issue.statusCategory === 'done' ? ' done' : ''}`}>
       <div className="wb-row">
         <IssueTypeIcon issue={issue} />
         <a className="wb-key" href={issue.url} target="_blank" rel="noreferrer">{issue.key}</a>
