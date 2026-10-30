@@ -284,7 +284,7 @@ export async function fetchGithub(settings: Settings): Promise<{
     fetchJson<GqlResponse>('https://api.github.com/graphql', {
       method: 'POST',
       headers: { authorization: `bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ query: PR_QUERY, variables: { q: effectiveGithubQuery(settings.githubQuery, settings.windowDays) } }),
+      body: JSON.stringify({ query: PR_QUERY, variables: { q: effectiveGithubQuery(settings.githubQuery, settings.windowDays, settings.includeMerged) } }),
     }, 45_000)
   let response: GqlResponse | undefined
   for (let attempt = 0; response === undefined; attempt += 1) {
@@ -320,6 +320,7 @@ export async function fetchGithub(settings: Settings): Promise<{
     if (!node || !('number' in node)) continue
     const pr = node as GqlPr
     if (pr.state === 'CLOSED') continue // closed without merging
+    if (pr.state === 'MERGED' && !settings.includeMerged) continue
     const head = pr.commits?.nodes?.[0]?.commit
     const contexts = head?.statusCheckRollup?.contexts?.nodes ?? []
     const raw: RawFailure[] = []

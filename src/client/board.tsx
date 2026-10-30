@@ -640,7 +640,7 @@ function PrCard(props: {
 
 type Draft = Pick<PublicSettings,
   'jiraBaseUrl' | 'jiraEmail' | 'supportIssueTypes' | 'excludedLabels' | 'excludedProjects' | 'windowDays' |
-  'githubQuery' | 'jenkinsUrl' | 'autoRefresh' | 'refreshMinutes'>
+  'githubQuery' | 'includeMerged' | 'jenkinsUrl' | 'autoRefresh' | 'refreshMinutes'>
 
 function draftFrom(settings: PublicSettings | undefined): Draft {
   return {
@@ -651,6 +651,7 @@ function draftFrom(settings: PublicSettings | undefined): Draft {
     excludedProjects: settings?.excludedProjects ?? '',
     windowDays: settings?.windowDays ?? 14,
     githubQuery: settings?.githubQuery ?? DEFAULT_GITHUB_QUERY,
+    includeMerged: settings?.includeMerged ?? false,
     jenkinsUrl: settings?.jenkinsUrl ?? '',
     autoRefresh: settings?.autoRefresh ?? true,
     refreshMinutes: settings?.refreshMinutes ?? 5,
@@ -762,6 +763,10 @@ export function SettingsForm(props: { store: WorkboardStore }): JSX.Element {
         <textarea className="wb-input" value={draft.githubQuery} onChange={(e) => set('githubQuery', e.target.value)} />
         <small>GitHub search syntax, e.g. append <code>org:your-org</code>. Closed-unmerged PRs are hidden. <a href="#" onClick={(e) => { e.preventDefault(); set('githubQuery', DEFAULT_GITHUB_QUERY) }}>Reset to default</a></small>
       </div>
+      <label className="wb-check-label">
+        <input type="checkbox" checked={draft.includeMerged} onChange={(e) => set('includeMerged', e.target.checked)} />
+        Include merged PRs (to follow their deployments)
+      </label>
       <div className="wb-field">
         <label>Personal access token (optional){current?.hasGithubToken ? <span className="wb-pill ok" style={{ marginLeft: 6 }}>Saved</span> : null}</label>
         <input className="wb-input" type="password" autoComplete="off" value={githubToken} onChange={(e) => setGithubToken(e.target.value)}

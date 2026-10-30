@@ -16,7 +16,7 @@ export const DATA_API_PATH = '/api/dsh-plugin-workboard/data'
 export const SETTINGS_API_PATH = '/api/dsh-plugin-workboard/settings'
 export const REFRESH_API_PATH = '/api/dsh-plugin-workboard/refresh'
 
-/** Open and merged PRs are kept; closed-unmerged PRs are dropped by the host. */
+/** Merged PRs are only kept when `includeMerged` is on; closed-unmerged PRs are always dropped. */
 export const DEFAULT_GITHUB_QUERY = 'is:pr author:@me archived:false sort:updated-desc'
 
 /** Settings that may be exposed to the client (no tokens). */
@@ -36,6 +36,8 @@ export interface WorkboardSettings {
    */
   windowDays: number
   githubQuery: string
+  /** Also show merged PRs (default off: only open PRs). */
+  includeMerged: boolean
   /** Jenkins base URL. Credentials are only ever sent to this origin. */
   jenkinsUrl: string
   autoRefresh: boolean
@@ -66,6 +68,7 @@ export const DEFAULT_SETTINGS: WorkboardSettings = {
   excludedProjects: '',
   windowDays: 14,
   githubQuery: DEFAULT_GITHUB_QUERY,
+  includeMerged: false,
   jenkinsUrl: '',
   autoRefresh: true,
   refreshMinutes: 5,
@@ -259,6 +262,7 @@ export function normalizeSettings(raw: unknown): WorkboardSettings {
     excludedProjects: normalizeList(input.excludedProjects, d.excludedProjects, true),
     windowDays: int(input.windowDays, d.windowDays, 1, 90),
     githubQuery: str(input.githubQuery, d.githubQuery) || d.githubQuery,
+    includeMerged: typeof input.includeMerged === 'boolean' ? input.includeMerged : d.includeMerged,
     jenkinsUrl: url(input.jenkinsUrl),
     autoRefresh: typeof input.autoRefresh === 'boolean' ? input.autoRefresh : d.autoRefresh,
     refreshMinutes: int(input.refreshMinutes, d.refreshMinutes, 1, 120),
@@ -266,13 +270,17 @@ export function normalizeSettings(raw: unknown): WorkboardSettings {
 }
 
 /**
- * Build the effective GitHub search query: append `updated:>=YYYY-MM-DD` for the active window,
- * unless the user query already constrains `updated:` itself.
+ * Build the effective GitHub search query: append `is:open` unless merged PRs are wanted (or the query
+ * already sets a state), and `updated:>=YYYY-MM-DD` for the time window unless the query constrains `updated:`.
  */
-export function effectiveGithubQuery(query: string, activeDays: number, now = Date.now()): string {
-  if (activeDays <= 0 || /\bupdated:/i.test(query)) return query
-  const since = new Date(now - activeDays * 86_400_000).toISOString().slice(0, 10)
-  return `${query} updated:>=${since}`
+export function effectiveGithubQuery(query: string, activeDays: number, includeMerged = true, now = Date.now()): string {
+  let out = query
+  if (!includeMerged && !/\bis:(open|closed|merged|unmerged)\b/i.test(out)) out = `${out} is:open`
+  if (activeDays > 0 && !/\bupdated:/i.test(out)) {
+    const since = new Date(now - activeDays * 86_400_000).toISOString().slice(0, 10)
+    out = `${out} updated:>=${since}`
+  }
+  return out
 }
 
 const JIRA_KEY_RE = /\b([A-Z][A-Z0-9]{1,9}-\d{1,7})\b/g
