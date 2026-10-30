@@ -2,7 +2,7 @@
  * @dsh-external/dsh-plugin-workboard — shared data model (used by host and client).
  *
  * The host periodically fetches:
- *   - Jira Cloud: issues matching a JQL query (default: my open issues plus those completed in the last 7 days);
+ *   - Jira Cloud: issues matching a JQL query (default: my current sprint and in-progress work);
  *   - GitHub: my open pull requests via GraphQL, including CI check rollup, review and merge state.
  * The snapshot is persisted to $DSH_HOME/plugins/dsh-plugin-workboard/data.json (no credentials).
  * Settings, including tokens, live in settings.json (mode 0600). Tokens are never sent to the browser.
@@ -14,9 +14,10 @@ export const DATA_API_PATH = '/api/dsh-plugin-workboard/data'
 export const SETTINGS_API_PATH = '/api/dsh-plugin-workboard/settings'
 export const REFRESH_API_PATH = '/api/dsh-plugin-workboard/refresh'
 
-/** My open issues plus the ones completed in the last 7 days. */
+/** My issues in open sprints or in progress, excluding work completed more than 7 days ago. */
 export const DEFAULT_JQL =
-  'assignee = currentUser() AND (statusCategory != Done OR statusCategoryChangedDate >= -7d) ORDER BY updated DESC'
+  'assignee = currentUser() AND (sprint in openSprints() OR statusCategory = "In Progress") AND ' +
+  '(statusCategory != Done OR statusCategoryChangedDate >= -7d) ORDER BY updated DESC'
 export const DEFAULT_GITHUB_QUERY = 'is:pr is:open author:@me archived:false sort:updated-desc'
 
 /** Settings that may be exposed to the client (no tokens). */
@@ -28,6 +29,10 @@ export interface WorkboardSettings {
   githubQuery: string
   /** Only show PRs updated within this many days (0 = no limit). */
   prActiveDays: number
+  /** Comma-separated Jira project keys rendered in their own swimlane (e.g. change-control projects). */
+  separateProjects: string
+  /** Comma-separated issue types hidden from the board (default: Epic). */
+  hiddenIssueTypes: string
   autoRefresh: boolean
   /** Auto refresh interval in minutes (1-120). */
   refreshMinutes: number
@@ -54,6 +59,8 @@ export const DEFAULT_SETTINGS: WorkboardSettings = {
   jql: DEFAULT_JQL,
   githubQuery: DEFAULT_GITHUB_QUERY,
   prActiveDays: 7,
+  separateProjects: '',
+  hiddenIssueTypes: 'Epic',
   autoRefresh: true,
   refreshMinutes: 5,
 }
@@ -71,6 +78,7 @@ export interface JiraIssue {
   priority?: string
   priorityIcon?: string
   project: string
+  /** Name of the active sprint the issue belongs to, if any. */
   sprint?: string
   updated: string
 }
@@ -127,6 +135,10 @@ export interface WorkboardSnapshot {
     /** Where the Jira credentials came from (settings, environment, login shell). */
     authSource?: string
     site?: string
+    /** Names of the active sprints found in the result. */
+    activeSprints?: string[]
+    /** Number of issues hidden by type or canceled status. */
+    hidden?: number
   }
   github: SourceResult<PullRequest> & { login?: string; tokenSource?: string }
 }
@@ -139,6 +151,17 @@ export interface DataPayload {
 
 function str(value: unknown, fallback: string): string {
   return typeof value === 'string' ? value.trim() : fallback
+}
+
+function normalizeList(value: unknown, fallback: string, upper: boolean): string {
+  if (typeof value !== 'string') return fallback
+  const items = value.split(',').map((v) => v.trim()).filter(Boolean)
+  return [...new Set(upper ? items.map((v) => v.toUpperCase()) : items)].join(', ')
+}
+
+/** Split a comma-separated settings list. */
+export function splitList(value: string): string[] {
+  return value.split(',').map((v) => v.trim()).filter(Boolean)
 }
 
 export function normalizeSettings(raw: unknown): WorkboardSettings {
@@ -155,6 +178,8 @@ export function normalizeSettings(raw: unknown): WorkboardSettings {
     prActiveDays: Number.isFinite(days) && input.prActiveDays !== null && input.prActiveDays !== ''
       ? Math.min(365, Math.max(0, Math.round(days)))
       : DEFAULT_SETTINGS.prActiveDays,
+    separateProjects: normalizeList(input.separateProjects, DEFAULT_SETTINGS.separateProjects, true),
+    hiddenIssueTypes: normalizeList(input.hiddenIssueTypes, DEFAULT_SETTINGS.hiddenIssueTypes, false),
     autoRefresh: typeof input.autoRefresh === 'boolean' ? input.autoRefresh : DEFAULT_SETTINGS.autoRefresh,
     refreshMinutes: Number.isFinite(minutes)
       ? Math.min(120, Math.max(1, Math.round(minutes)))

@@ -6,13 +6,14 @@ A DSH plugin that puts **my Jira issues** and **my GitHub pull requests (CI / re
 
 - "Workboard" entry at the bottom of the DSH sidebar; the red badge shows how many PRs have failing CI
 - Full-screen board (press Esc to close)
-  - Jira swimlanes: To Do / In Progress / Done (only when present), with issue type, priority, status and sprint
+  - Jira board with one column per actual status (in workflow order; all done statuses share a "Done (7d)" column), the active sprint in the header, and optional separate swimlanes per project (e.g. change-control projects), collapsible
+  - Epics (configurable hidden issue types) and canceled issues are hidden
   - My pull requests grouped by CI failing / running / passing / no CI, with review decision, conflicts, behind-base and diff size
   - Expandable check list per PR (failures first, linking to the CI logs)
   - Jira keys found in PR titles or branch names (e.g. `PROJ-123`) link PRs to issues: issue cards list their PRs with CI status, and clicking a key on a PR scrolls to the issue
   - Text filter and a "Needs attention" toggle (CI failures, requested changes, conflicts)
 - Settings (gear icon on the board, or Settings > Workboard)
-  - Jira: site URL (e.g. `https://your-domain.atlassian.net`), email, API token, JQL (default: my open issues plus those completed in the last 7 days)
+  - Jira: site URL (e.g. `https://your-domain.atlassian.net`), email, API token, JQL (default: my issues in open sprints or in progress, plus work completed in the last 7 days), separate swimlane projects, hidden issue types
   - GitHub: PR search query (default `is:pr is:open author:@me archived:false`), active window (default: PRs updated in the last 7 days, 0 = no limit), optional personal access token
   - Auto refresh interval (default 5 minutes)
 

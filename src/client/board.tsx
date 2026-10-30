@@ -1,11 +1,12 @@
 /**
  * Workboard UI: sidebar entry button, full-screen board (shell.overlay), settings form (in-board and settings page).
  */
-import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { Fragment, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
 import {
   DEFAULT_GITHUB_QUERY,
   DEFAULT_JQL,
   relativeTime,
+  splitList,
   type CheckItem,
   type CiState,
   type JiraIssue,
@@ -33,7 +34,18 @@ export const WORKBOARD_CSS = `
 .wb-btn.icon{padding:5px 7px}
 .wb-btn.on{background:var(--dsw-alias-interactive-bg-active,#e8ebf0);font-weight:600}
 .wb-body{flex:1;min-height:0;display:flex}
-.wb-board{flex:1;min-width:0;display:grid;grid-template-columns:repeat(var(--wb-lanes,2),minmax(240px,1fr)) minmax(360px,1.25fr);gap:14px;padding:16px 18px;overflow:auto}
+.wb-board{flex:1;min-width:0;display:flex;gap:14px;padding:16px 18px;overflow:hidden}
+.wb-jira{flex:1;min-width:0;display:flex;flex-direction:column;border-radius:14px;background:var(--wb-lane-bg);border:1px solid var(--dsw-alias-border-l1,#e6e8ec);overflow:hidden}
+.wb-lane.pr{flex:none;width:400px}
+.wb-swim{flex:1;min-height:0;overflow:auto;display:grid;gap:8px 10px;padding:0 10px 14px;align-content:start}
+.wb-col-head{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:7px;padding:8px 4px 6px;font-size:12px;font-weight:650;background:var(--wb-lane-bg);border-bottom:2px solid var(--wb-col-color,#8c96a5)}
+.wb-col-head .wb-count{margin-left:auto;font-weight:600;font-size:11px;padding:0 7px;border-radius:999px;background:var(--dsw-alias-interactive-bg-active,#e8ebf0);color:var(--wb-muted)}
+.wb-swim-head{grid-column:1 / -1;display:flex;align-items:center;gap:7px;margin-top:6px;padding:5px 6px;border:none;border-radius:8px;background:transparent;color:var(--wb-muted);font:inherit;font-size:11.5px;font-weight:650;text-transform:uppercase;letter-spacing:.04em;cursor:pointer;text-align:left}
+.wb-swim-head:hover{background:var(--dsw-alias-interactive-bg-hover,#f0f1f4)}
+.wb-swim-head .chev{display:inline-block;transition:transform .12s}
+.wb-swim-head.collapsed .chev{transform:rotate(-90deg)}
+.wb-cell{display:flex;flex-direction:column;gap:8px;min-width:0}
+.wb-sprint{font-size:11px;font-weight:600;padding:0 8px;line-height:18px;border-radius:999px;color:var(--dsw-alias-brand-primary,#3b6ef6);background:color-mix(in srgb,var(--dsw-alias-brand-primary,#3b6ef6) 10%,transparent)}
 .wb-lane{display:flex;flex-direction:column;min-height:0;border-radius:14px;background:var(--wb-lane-bg);border:1px solid var(--dsw-alias-border-l1,#e6e8ec)}
 .wb-lane-head{flex:none;display:flex;align-items:center;gap:8px;padding:11px 12px 9px;font-weight:650;font-size:12.5px}
 .wb-lane-head .wb-count{margin-left:auto;font-weight:600;font-size:11px;padding:0 7px;border-radius:999px;background:var(--dsw-alias-interactive-bg-active,#e8ebf0);color:var(--wb-muted)}
@@ -99,7 +111,7 @@ textarea.wb-input{resize:vertical;min-height:58px;font-family:ui-monospace,SFMon
 .wb-badge{min-width:16px;height:16px;padding:0 4px;box-sizing:border-box;border-radius:999px;background:var(--dsw-alias-state-error-primary,#e5484d);color:#fff;font-size:10px;font-weight:700;line-height:16px;text-align:center}
 .wb-sidebar-action:not(.rail) .wb-badge{margin-left:auto;margin-right:8px}
 .wb-sidebar-action.rail .wb-badge{position:absolute;top:-2px;right:-4px}
-@media (max-width:1100px){.wb-board{grid-template-columns:1fr 1fr}.wb-search{width:150px}}
+@media (max-width:1100px){.wb-lane.pr{width:320px}.wb-search{width:150px}}
 `
 
 /* ─────────────────────────── Icons ─────────────────────────── */
@@ -150,11 +162,46 @@ function CiIcon(props: { state: CiState | CheckItem['state']; size?: number }): 
 
 /* ─────────────────────────── Helpers ─────────────────────────── */
 
-const LANES: Array<{ key: StatusCategory; label: string; color: string }> = [
-  { key: 'new', label: 'To Do', color: '#8c96a5' },
-  { key: 'indeterminate', label: 'In Progress', color: '#3b6ef6' },
-  { key: 'done', label: 'Done', color: '#2f9e62' },
+const CATEGORY_COLOR: Record<StatusCategory, string> = { new: '#8c96a5', indeterminate: '#3b6ef6', done: '#2f9e62' }
+const CATEGORY_RANK: Record<StatusCategory, number> = { new: 0, indeterminate: 1, done: 2 }
+/** Typical workflow order (normalized status names); unknown statuses keep their first-seen order. */
+const STATUS_ORDER = [
+  'backlog', 'todo', 'open', 'selectedfordevelopment', 'readyfordev', 'readyfordevelopment',
+  'inprogress', 'indevelopment', 'blocked', 'onhold', 'pendingcustomer', 'waitingforcustomer',
+  'reviewneeded', 'inreview', 'codereview', 'review', 'qa', 'inqa', 'testing', 'readyforqa',
+  'readyfordeploy', 'readyforrelease', 'readyforproduction', 'deployed',
 ]
+const DONE_COLUMN = '__done'
+
+interface StatusColumn {
+  id: string
+  label: string
+  category: StatusCategory
+}
+
+const normalizeStatus = (status: string): string => status.toLowerCase().replace(/[^a-z0-9]/g, '')
+const columnIdOf = (issue: JiraIssue): string => (issue.statusCategory === 'done' ? DONE_COLUMN : normalizeStatus(issue.status))
+
+/** One column per actual status (To Do / To-Do merged); all done statuses share one "Done" column. */
+function buildColumns(issues: JiraIssue[]): StatusColumn[] {
+  const columns = new Map<string, StatusColumn & { seen: number }>()
+  issues.forEach((issue, index) => {
+    const id = columnIdOf(issue)
+    if (columns.has(id)) return
+    columns.set(id, {
+      id,
+      label: id === DONE_COLUMN ? 'Done (7d)' : issue.status,
+      category: issue.statusCategory,
+      seen: index,
+    })
+  })
+  const rank = (id: string): number => {
+    const index = STATUS_ORDER.indexOf(id)
+    return index === -1 ? STATUS_ORDER.length : index
+  }
+  return [...columns.values()].sort((a, b) =>
+    CATEGORY_RANK[a.category] - CATEGORY_RANK[b.category] || rank(a.id) - rank(b.id) || a.seen - b.seen)
+}
 
 const PR_GROUPS: Array<{ key: CiState; label: string }> = [
   { key: 'failure', label: 'CI failing' },
@@ -233,6 +280,7 @@ function Board(props: { store: WorkboardStore }): JSX.Element {
   const [filter, setFilter] = useState('')
   const [onlyAttention, setOnlyAttention] = useState(false)
   const [highlight, setHighlight] = useState<string | null>(null)
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set())
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
@@ -269,7 +317,19 @@ function Board(props: { store: WorkboardStore }): JSX.Element {
     return matches(filter, pr.title, pr.repo, pr.branch, String(pr.number), ...pr.jiraKeys)
   })
 
-  const lanes = LANES.filter((lane) => lane.key !== 'done' || issues.some((i) => i.statusCategory === 'done'))
+  const columns = buildColumns(issues)
+  const separate = splitList(settings?.separateProjects ?? '').map((p) => p.toUpperCase())
+  const groups = [
+    { id: '__main', label: 'My work', issues: issues.filter((i) => !separate.includes(i.project.toUpperCase())) },
+    ...separate.map((project) => ({ id: project, label: project, issues: issues.filter((i) => i.project.toUpperCase() === project) })),
+  ].filter((group, index) => index === 0 || group.issues.length > 0)
+  const toggleGroup = (id: string): void =>
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
   const failing = (github?.items ?? []).filter((pr) => pr.ciState === 'failure').length
 
   const focusKey = (key: string): void => {
@@ -302,27 +362,48 @@ function Board(props: { store: WorkboardStore }): JSX.Element {
       </div>
       {state.error ? <div className="wb-banner err" style={{ margin: '10px 18px 0' }}>{state.error}</div> : null}
       <div className="wb-body">
-        <div className="wb-board" style={{ ['--wb-lanes' as string]: lanes.length }}>
-          {lanes.map((lane, index) => {
-            const laneIssues = issues.filter((i) => i.statusCategory === lane.key)
-            return (
-              <section className="wb-lane" key={lane.key}>
-                <div className="wb-lane-head">
-                  <span className="wb-lane-dot" style={{ background: lane.color }} />
-                  <IconJira />Jira · {lane.label}
-                  <span className="wb-count">{laneIssues.length}</span>
-                </div>
-                {index === 0 ? <JiraBanner store={store} jira={jira} settings={settings} /> : null}
-                <div className="wb-lane-list">
-                  {laneIssues.map((issue) => (
-                    <IssueCard key={issue.key} issue={issue} prs={prsByKey.get(issue.key) ?? []} highlight={highlight === issue.key} now={now} />
-                  ))}
-                  {laneIssues.length === 0 ? <div className="wb-empty">{jira?.configured === false ? '-' : 'No issues'}</div> : null}
-                </div>
-              </section>
-            )
-          })}
-          <section className="wb-lane">
+        <div className="wb-board">
+          <section className="wb-jira">
+            <div className="wb-lane-head">
+              <IconJira />Jira
+              {(jira?.activeSprints ?? []).map((name) => <span key={name} className="wb-sprint" title="Active sprint">{name}</span>)}
+              {jira?.hidden ? <span className="wb-pill" title="Hidden by issue type or canceled status (see settings)">{jira.hidden} hidden</span> : null}
+              <span className="wb-count">{issues.length}</span>
+            </div>
+            <JiraBanner store={store} jira={jira} settings={settings} />
+            {columns.length === 0 ? (
+              <div className="wb-empty">{jira?.configured === false ? '-' : snapshot ? 'No matching issues' : 'Fetching...'}</div>
+            ) : (
+              <div className="wb-swim" style={{ gridTemplateColumns: `repeat(${columns.length}, minmax(220px, 1fr))` }}>
+                {columns.map((column) => (
+                  <div key={column.id} className="wb-col-head" style={{ ['--wb-col-color' as string]: CATEGORY_COLOR[column.category] }}>
+                    {column.label}
+                    <span className="wb-count">{issues.filter((i) => columnIdOf(i) === column.id).length}</span>
+                  </div>
+                ))}
+                {groups.map((group) => {
+                  const isCollapsed = collapsedGroups.has(group.id)
+                  return (
+                    <Fragment key={group.id}>
+                      {groups.length > 1 ? (
+                        <button type="button" className={`wb-swim-head${isCollapsed ? ' collapsed' : ''}`} onClick={() => toggleGroup(group.id)}>
+                          <span className="chev">▾</span>{group.label}<span>· {group.issues.length}</span>
+                        </button>
+                      ) : null}
+                      {isCollapsed ? null : columns.map((column) => (
+                        <div key={`${group.id}-${column.id}`} className="wb-cell">
+                          {group.issues.filter((i) => columnIdOf(i) === column.id).map((issue) => (
+                            <IssueCard key={issue.key} issue={issue} prs={prsByKey.get(issue.key) ?? []} highlight={highlight === issue.key} now={now} />
+                          ))}
+                        </div>
+                      ))}
+                    </Fragment>
+                  )
+                })}
+              </div>
+            )}
+          </section>
+          <section className="wb-lane pr">
             <div className="wb-lane-head">
               <span className="wb-lane-dot" style={{ background: '#8250df' }} />
               <IconPr />My pull requests
@@ -393,7 +474,6 @@ function IssueCard(props: { issue: JiraIssue; prs: PullRequest[]; highlight: boo
       <a className="wb-summary" href={issue.url} target="_blank" rel="noreferrer">{issue.summary}</a>
       <div className="wb-meta">
         <span className={`wb-pill${issue.statusCategory === 'indeterminate' ? ' info' : issue.statusCategory === 'done' ? ' ok' : ''}`}>{issue.status}</span>
-        {issue.sprint ? <span className="wb-pill" title="Sprint">{issue.sprint}</span> : null}
         <span>{relativeTime(issue.updated, props.now)}</span>
       </div>
       {prs.length > 0 ? (
@@ -493,6 +573,8 @@ export function SettingsForm(props: { store: WorkboardStore }): JSX.Element {
     jql: current?.jql ?? DEFAULT_JQL,
     githubQuery: current?.githubQuery ?? DEFAULT_GITHUB_QUERY,
     prActiveDays: current?.prActiveDays ?? 7,
+    separateProjects: current?.separateProjects ?? '',
+    hiddenIssueTypes: current?.hiddenIssueTypes ?? 'Epic',
     autoRefresh: current?.autoRefresh ?? true,
     refreshMinutes: current?.refreshMinutes ?? 5,
   }))
@@ -514,6 +596,8 @@ export function SettingsForm(props: { store: WorkboardStore }): JSX.Element {
       jql: current.jql,
       githubQuery: current.githubQuery,
       prActiveDays: current.prActiveDays,
+      separateProjects: current.separateProjects,
+      hiddenIssueTypes: current.hiddenIssueTypes,
       autoRefresh: current.autoRefresh,
       refreshMinutes: current.refreshMinutes,
     })
@@ -565,7 +649,17 @@ export function SettingsForm(props: { store: WorkboardStore }): JSX.Element {
       <div className="wb-field">
         <label>JQL</label>
         <textarea className="wb-input" value={draft.jql} onChange={(e) => set('jql', e.target.value)} />
-        <small>Default: my open issues plus those completed in the last 7 days. <a href="#" onClick={(e) => { e.preventDefault(); set('jql', DEFAULT_JQL) }}>Reset to default</a></small>
+        <small>Default: my issues in open sprints or in progress, plus work completed in the last 7 days. <a href="#" onClick={(e) => { e.preventDefault(); set('jql', DEFAULT_JQL) }}>Reset to default</a></small>
+      </div>
+      <div className="wb-field">
+        <label>Separate swimlanes</label>
+        <input className="wb-input" value={draft.separateProjects} onChange={(e) => set('separateProjects', e.target.value)} placeholder="Project keys, e.g. OPS, CHG" />
+        <small>Issues from these projects get their own collapsible swimlane instead of mixing with your work.</small>
+      </div>
+      <div className="wb-field">
+        <label>Hidden issue types</label>
+        <input className="wb-input" value={draft.hiddenIssueTypes} onChange={(e) => set('hiddenIssueTypes', e.target.value)} placeholder="e.g. Epic, Sub-task" />
+        <small>Comma-separated. Canceled issues are always hidden.</small>
       </div>
 
       <h4 style={{ marginTop: 10 }}><IconPr />GitHub</h4>

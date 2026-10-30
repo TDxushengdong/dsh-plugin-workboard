@@ -19,6 +19,7 @@ import {
   SETTINGS_API_PATH,
   effectiveGithubQuery,
   extractJiraKeys,
+  splitList,
   normalizeSettings,
   type CheckItem,
   type CheckState,
@@ -95,15 +96,39 @@ interface JiraSearchResponse {
       issuetype?: { name?: string; iconUrl?: string }
       priority?: { name?: string; iconUrl?: string }
       project?: { key?: string; name?: string }
-      customfield_10020?: Array<{ name?: string; state?: string }> | null
+      [field: string]: unknown
     }
   }>
   total?: number
 }
 
-const JIRA_FIELDS = ['summary', 'status', 'issuetype', 'priority', 'project', 'updated', 'customfield_10020']
+const JIRA_FIELDS = ['summary', 'status', 'issuetype', 'priority', 'project', 'updated']
 
-async function fetchJira(creds: JiraCreds, jql: string): Promise<{ items: JiraIssue[]; total?: number }> {
+/** The sprint custom field id differs per site: discover it once per site and cache it. */
+const sprintFieldCache = new Map<string, string | null>()
+
+async function sprintFieldId(base: string, headers: Record<string, string>): Promise<string | null> {
+  if (sprintFieldCache.has(base)) return sprintFieldCache.get(base) ?? null
+  try {
+    const fields = await fetchJson<Array<{ id: string; name?: string; schema?: { custom?: string } }>>(
+      `${base}/rest/api/3/field`, { method: 'GET', headers }, 20_000)
+    const field = fields.find((f) => f.schema?.custom === 'com.pyxis.greenhopper.jira:gh-sprint') ??
+      fields.find((f) => f.name?.toLowerCase() === 'sprint')
+    sprintFieldCache.set(base, field?.id ?? null)
+    return field?.id ?? null
+  } catch (error) {
+    log(`Sprint field discovery failed: ${errorText(error)}`)
+    return null
+  }
+}
+
+const CANCELED_STATUS = /^(cancel+ed|won'?t do|rejected)$/i
+
+async function fetchJira(
+  creds: JiraCreds,
+  jql: string,
+  hiddenTypes: string[],
+): Promise<{ items: JiraIssue[]; total?: number; activeSprints: string[]; hidden: number }> {
   const base = creds.baseUrl
   const auth = Buffer.from(`${creds.email}:${creds.token}`).toString('base64')
   const headers = { authorization: `Basic ${auth}`, 'content-type': 'application/json' }
@@ -116,27 +141,39 @@ async function fetchJira(creds: JiraCreds, jql: string): Promise<{ items: JiraIs
     if (status === 401 || status === 403) throw new Error(`Jira authentication failed (HTTP ${status}): check the email and API token`)
     throw error
   }
+  const sprintField = await sprintFieldId(base, headers)
+  const fields = sprintField ? [...JIRA_FIELDS, sprintField] : JIRA_FIELDS
   let data: JiraSearchResponse
   try {
     // Enhanced search endpoint (the legacy /rest/api/3/search is being retired on Cloud).
     data = await fetchJson<JiraSearchResponse>(`${base}/rest/api/3/search/jql`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ jql, maxResults: 100, fields: JIRA_FIELDS }),
+      body: JSON.stringify({ jql, maxResults: 100, fields }),
     })
   } catch (error) {
     const status = (error as { status?: number }).status
     if (status !== 404 && status !== 405) throw error
-    const query = new URLSearchParams({ jql, maxResults: '100', fields: JIRA_FIELDS.join(',') })
+    const query = new URLSearchParams({ jql, maxResults: '100', fields: fields.join(',') })
     data = await fetchJson<JiraSearchResponse>(`${base}/rest/api/3/search?${query}`, { method: 'GET', headers })
   }
-  const items: JiraIssue[] = (data.issues ?? []).map((issue) => {
+  const hiddenTypeSet = new Set(hiddenTypes.map((t) => t.toLowerCase()))
+  const activeSprints = new Set<string>()
+  let hidden = 0
+  const items: JiraIssue[] = []
+  for (const issue of data.issues ?? []) {
     const f = issue.fields ?? {}
+    if (hiddenTypeSet.has((f.issuetype?.name ?? '').toLowerCase()) || CANCELED_STATUS.test(f.status?.name ?? '')) {
+      hidden += 1
+      continue
+    }
     const cat = f.status?.statusCategory?.key
     const statusCategory: StatusCategory = cat === 'done' ? 'done' : cat === 'indeterminate' ? 'indeterminate' : 'new'
-    const sprints = Array.isArray(f.customfield_10020) ? f.customfield_10020 : []
-    const sprint = sprints.find((s) => s?.state === 'active') ?? sprints[sprints.length - 1]
-    return {
+    const rawSprints = sprintField ? f[sprintField] : null
+    const sprints = Array.isArray(rawSprints) ? (rawSprints as Array<{ name?: string; state?: string }>) : []
+    const sprint = sprints.find((s) => s?.state === 'active')
+    if (sprint?.name) activeSprints.add(sprint.name)
+    items.push({
       key: issue.key,
       url: `${base}/browse/${issue.key}`,
       summary: f.summary ?? '',
@@ -149,9 +186,9 @@ async function fetchJira(creds: JiraCreds, jql: string): Promise<{ items: JiraIs
       project: f.project?.key ?? issue.key.split('-')[0],
       sprint: sprint?.name,
       updated: f.updated ?? '',
-    }
-  })
-  return { items, total: data.total }
+    })
+  }
+  return { items, total: data.total, activeSprints: [...activeSprints], hidden }
 }
 
 /* ─────────────────────────── GitHub ─────────────────────────── */
@@ -514,7 +551,7 @@ export function apply(ctx: Context): void {
       const creds = await resolveJira(current)
       const [jira, github] = await Promise.allSettled([
         creds
-          ? fetchJira(creds, current.jql)
+          ? fetchJira(creds, current.jql, splitList(current.hiddenIssueTypes))
           : Promise.reject(new Error('Jira is not configured: set site, email and API token in settings, or export ATLASSIAN_SITE_NAME / ATLASSIAN_USER_EMAIL / ATLASSIAN_API_TOKEN')),
         fetchGithub(current),
       ])
@@ -522,7 +559,8 @@ export function apply(ctx: Context): void {
         version: 1,
         generatedAt: now,
         jira: jira.status === 'fulfilled'
-          ? { ok: true, items: jira.value.items, total: jira.value.total, fetchedAt: now, configured: true, authSource: creds?.source, site: creds?.baseUrl }
+          ? { ok: true, items: jira.value.items, total: jira.value.total, fetchedAt: now, configured: true, authSource: creds?.source, site: creds?.baseUrl,
+            activeSprints: jira.value.activeSprints, hidden: jira.value.hidden }
           : {
             ok: false,
             items: prev?.jira.items ?? [],
@@ -604,7 +642,7 @@ export function apply(ctx: Context): void {
             const sourcesChanged =
               merged.jiraBaseUrl !== settings.jiraBaseUrl || merged.jiraEmail !== settings.jiraEmail ||
               merged.jql !== settings.jql || merged.githubQuery !== settings.githubQuery ||
-              merged.prActiveDays !== settings.prActiveDays ||
+              merged.prActiveDays !== settings.prActiveDays || merged.hiddenIssueTypes !== settings.hiddenIssueTypes ||
               merged.jiraToken !== settings.jiraToken || merged.githubToken !== settings.githubToken
             settings = merged
             writeSettings(merged)
