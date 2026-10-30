@@ -1,7 +1,8 @@
 // Workboard Pet: a small always-on-top desktop pet that shows the Workboard state without opening DSH.
 //
 //   happy (green)   everything is fine
-//   alarm (red)     at least one of my PRs is failing (CI / Jenkins / deployment); badge "PR n"
+//   alarm (red)     a PR failure I have not acknowledged yet (CI / Jenkins / deployment); badge "PR n"
+//   watching (amber) PRs are still failing but I marked them as read; gray badge "PR n"
 //   excited (blue)  someone assigned me an issue or mentioned me in Jira; badges "+n" / "@n"
 //   confused (gray) the last refresh failed
 //
@@ -87,7 +88,7 @@ struct Failure: Decodable {
 }
 
 enum Mood {
-    case loading, happy, alarm, excited, confused
+    case loading, happy, alarm, watching, excited, confused
 }
 
 private let isoFormatter: ISO8601DateFormatter = {
@@ -132,9 +133,22 @@ final class PetState {
         get { Date(timeIntervalSince1970: defaults.double(forKey: "mentionsSeenAt")) }
         set { defaults.set(newValue.timeIntervalSince1970, forKey: "mentionsSeenAt") }
     }
+    /// Failure signatures already announced with a bubble.
     var knownFailing: Set<String> {
         get { Set(defaults.stringArray(forKey: "knownFailing") ?? []) }
         set { defaults.set(Array(newValue), forKey: "knownFailing") }
+    }
+    /// Failure signatures acknowledged with "Mark all as read".
+    var acknowledgedFailing: Set<String> {
+        get { Set(defaults.stringArray(forKey: "acknowledgedFailing") ?? []) }
+        set { defaults.set(Array(newValue), forKey: "acknowledgedFailing") }
+    }
+
+    /// A PR's failure identity: the PR plus what is failing. A new kind of failure on the same PR is "new" again.
+    func signature(_ pr: PullRequest) -> String {
+        let builds = pr.jenkins.filter { $0.state == "failure" || $0.state == "error" }.map(\.name).sorted()
+        let reasons = pr.failures.map { "\($0.source):\($0.summary)" }.sorted()
+        return ([pr.id, pr.ciState] + builds + reasons).joined(separator: "|")
     }
     var initialized: Bool {
         get { defaults.bool(forKey: "initialized") }
@@ -142,6 +156,13 @@ final class PetState {
     }
 
     var failingPRs: [PullRequest] { snapshot?.github?.items.filter { $0.overall == "failure" } ?? [] }
+    /// Preview only: treat every current failure as acknowledged without touching the stored state.
+    var previewAcknowledged = false
+    var unacknowledgedFailing: [PullRequest] {
+        if previewAcknowledged { return [] }
+        let acknowledged = acknowledgedFailing
+        return failingPRs.filter { !acknowledged.contains(signature($0)) }
+    }
     var openIssues: [Issue] { snapshot?.jira?.items.filter { $0.statusCategory != "done" } ?? [] }
     var newIssues: [Issue] { openIssues.filter { !seenIssueKeys.contains($0.key) } }
     var mentions: [Mention] { snapshot?.jira?.mentions ?? [] }
@@ -158,15 +179,17 @@ final class PetState {
 
     var mood: Mood {
         if snapshot == nil { return lastError == nil ? .loading : .confused }
-        if !failingPRs.isEmpty { return .alarm }
+        if !unacknowledgedFailing.isEmpty { return .alarm }
         if !newIssues.isEmpty || !newMentions.isEmpty { return .excited }
         if sourceError != nil { return .confused }
-        return .happy
+        return failingPRs.isEmpty ? .happy : .watching
     }
 
+    /// Marks new issues and mentions as read and acknowledges the current PR failures.
     func markAllRead() {
         seenIssueKeys = seenIssueKeys.union(openIssues.map(\.key))
         mentionsSeenAt = Date()
+        acknowledgedFailing = Set(failingPRs.map(signature))
     }
 
     /// The first successful load marks everything as seen except mentions from the last 24 hours.
@@ -273,6 +296,7 @@ final class PetView: NSView {
         switch mood {
         case .happy: body = color(0x34C77B)
         case .alarm: body = color(0xF2555A)
+        case .watching: body = color(0xE6A23C)
         case .excited: body = color(0x4C8DF6)
         case .confused, .loading: body = color(0x9AA3AE)
         }
@@ -364,6 +388,9 @@ final class PetView: NSView {
             mouth.appendArc(withCenter: NSPoint(x: cx, y: my + 5), radius: 6, startAngle: 200, endAngle: 340)
         case .alarm:
             mouth.appendArc(withCenter: NSPoint(x: cx, y: my - 4), radius: 6, startAngle: 30, endAngle: 150)
+        case .watching:
+            mouth.move(to: NSPoint(x: cx - 5, y: my + 1))
+            mouth.line(to: NSPoint(x: cx + 5, y: my + 1))
         case .excited:
             color(0x1F2329).setFill()
             NSBezierPath(ovalIn: NSRect(x: cx - 4, y: my - 4, width: 8, height: 8)).fill()
@@ -390,7 +417,10 @@ final class PetView: NSView {
         let newIssues = state.newIssues.count
         let newMentions = state.newMentions.count
         let top = bounds.maxY - 20
-        if failing > 0 { badge("PR \(failing)", fill: color(0xE5484D), at: NSPoint(x: 2, y: top)) }
+        if failing > 0 {
+            let fresh = !state.unacknowledgedFailing.isEmpty
+            badge("PR \(failing)", fill: fresh ? color(0xE5484D) : color(0x8C96A5), at: NSPoint(x: 2, y: top))
+        }
         var rightX = bounds.maxX - 2
         if newMentions > 0 {
             badge("@\(newMentions)", fill: color(0x3B6EF6), at: NSPoint(x: rightX, y: top), alignRight: true)
@@ -586,8 +616,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func announce() {
         let failing = state.failingPRs
         let known = state.knownFailing
-        let newlyFailing = failing.filter { !known.contains($0.id) }
-        state.knownFailing = Set(failing.map(\.id))
+        let newlyFailing = failing.filter { !known.contains(state.signature($0)) }
+        state.knownFailing = Set(failing.map(state.signature))
+        // Drop acknowledgements of failures that are gone, so a recurrence alarms again.
+        state.acknowledgedFailing = state.acknowledgedFailing.intersection(state.knownFailing)
         let label = state.snapshot?.github?.jenkinsLabel ?? "Jenkins"
 
         if let pr = newlyFailing.first {
@@ -637,7 +669,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func summaryLine() -> String {
         let updated = relative(state.lastRefresh)
         if let error = state.sourceError, state.snapshot == nil { return "Workboard: \(error)" }
-        return "Workboard · \(state.failingPRs.count) failing PR(s) · \(state.newIssues.count) new issue(s) · \(state.newMentions.count) new mention(s) · updated \(updated)"
+        return "Workboard · \(state.failingPRs.count) failing PR(s) (\(state.unacknowledgedFailing.count) unread) · \(state.newIssues.count) new issue(s) · \(state.newMentions.count) new mention(s) · updated \(updated)"
     }
 
     func showMenu() {
@@ -652,12 +684,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let label = state.snapshot?.github?.jenkinsLabel ?? "Jenkins"
         menu.addItem(.separator())
+        let acknowledged = state.acknowledgedFailing
         addSection(menu, "Failing PRs (\(state.failingPRs.count))")
         if state.failingPRs.isEmpty { addInfo(menu, "    All green") }
         for pr in state.failingPRs {
+            let seenMark = acknowledged.contains(state.signature(pr)) ? "  (read)" : ""
             let builds = pr.jenkins.filter { $0.state == "failure" || $0.state == "error" }.map { "\(label) \($0.name)" }
             let ci = pr.ciState == "failure" ? ["CI"] : []
-            addLink(menu, "✗ \(repoShort(pr.repo))#\(pr.number)  \((ci + builds).joined(separator: ", "))", pr.url, tip: pr.title)
+            addLink(menu, "✗ \(repoShort(pr.repo))#\(pr.number)  \((ci + builds).joined(separator: ", "))\(seenMark)", pr.url, tip: pr.title)
             for failure in pr.failures.prefix(3) {
                 addLink(menu, "      \(failure.source): \(clip(failure.summary, 70))", failure.url ?? pr.url, tip: failure.summary)
             }
@@ -728,6 +762,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func markRead() {
         state.markAllRead()
+        hideBubble()
         petView.toolTip = summaryLine()
         petView.needsDisplay = true
     }
@@ -750,11 +785,11 @@ func renderPreview(to path: String) {
     let failing = #"{"jira":{"ok":true,"items":[],"mentions":[]},"github":{"ok":true,"jenkinsLabel":"CI","items":[{"id":"p1","repo":"org/app","number":12,"title":"t","url":"u","overall":"failure","ciState":"success","jenkins":[{"name":"pr-merge","state":"error","url":null}],"failures":[]}]}}"#
     let excited = #"{"jira":{"ok":true,"items":[{"key":"PROJ-9","url":"u","summary":"s","status":"To Do","statusCategory":"new","bucket":"assigned","reporter":"Ann"}],"mentions":[{"id":"m1","issueKey":"PROJ-1","issueSummary":"s","commentUrl":"u","author":"Ann","created":"\#(future)","excerpt":"hi"}]},"github":{"ok":true,"items":[]}}"#
     let happy = #"{"jira":{"ok":true,"items":[],"mentions":[]},"github":{"ok":true,"items":[]}}"#
-    let cases: [(String?, String?)] = [(happy, nil), (failing, nil), (excited, nil), (nil, "offline")]
+    let cases: [(String?, String?, Bool)] = [(happy, nil, false), (failing, nil, false), (failing, nil, true), (excited, nil, false), (nil, "offline", false)]
     let cell = NSSize(width: 112, height: 108)
     let bubbleText = "CI pr-merge failed\napp#12\nThis commit cannot be built"
     let bubbleSize = BubbleView.size(for: bubbleText)
-    let canvas = NSImage(size: NSSize(width: cell.width * 4 + 40 + bubbleSize.width, height: max(cell.height, bubbleSize.height) + 20))
+    let canvas = NSImage(size: NSSize(width: cell.width * 5 + 40 + bubbleSize.width, height: max(cell.height, bubbleSize.height) + 20))
     canvas.lockFocus()
     NSColor(white: 0.93, alpha: 1).setFill()
     NSRect(origin: .zero, size: canvas.size).fill()
@@ -762,6 +797,7 @@ func renderPreview(to path: String) {
         let state = PetState()
         state.snapshot = item.0.flatMap(snapshot)
         state.lastError = item.1
+        state.previewAcknowledged = item.2
         let view = PetView(frame: NSRect(origin: .zero, size: cell), state: state)
         view.tick()
         if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
@@ -774,7 +810,7 @@ func renderPreview(to path: String) {
     bubble.tint = .systemRed
     if let rep = bubble.bitmapImageRepForCachingDisplay(in: bubble.bounds) {
         bubble.cacheDisplay(in: bubble.bounds, to: rep)
-        rep.draw(in: NSRect(x: 30 + cell.width * 4, y: 10, width: bubble.bounds.width, height: bubble.bounds.height))
+        rep.draw(in: NSRect(x: 30 + cell.width * 5, y: 10, width: bubble.bounds.width, height: bubble.bounds.height))
     }
     canvas.unlockFocus()
     if let tiff = canvas.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {

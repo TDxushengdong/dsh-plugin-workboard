@@ -57,12 +57,14 @@ A small always-on-top pet that shows the same state without opening DSH, refresh
 | Pet | Meaning |
 |---|---|
 | green, smiling | all good |
-| red, frowning, badge `PR n` | n of my PRs are failing (CI, Jenkins or deployment) |
+| red, frowning, badge `PR n` | n of my PRs are failing (CI, Jenkins or deployment) and I have not marked them as read |
+| amber, calm, gray badge `PR n` | PRs are still failing but already marked as read; a new kind of failure turns it red again |
 | blue, waving, badges `+n` / `@n` | new issues assigned to me / new Jira mentions |
 | gray with `?` | the last refresh failed |
 
 A speech bubble announces each new event (a PR that just started failing, a new mention, a new assignment).
 Click the pet for the list (items open in the browser, plus "Mark all as read" and "Refresh now"); drag it anywhere.
+"Mark all as read" clears new assignments and mentions and acknowledges the current PR failures.
 
 ```bash
 pnpm run build                       # builds lib/cli.js
