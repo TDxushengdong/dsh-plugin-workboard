@@ -284,7 +284,7 @@ export async function fetchGithub(settings: Settings): Promise<{
     fetchJson<GqlResponse>('https://api.github.com/graphql', {
       method: 'POST',
       headers: { authorization: `bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ query: PR_QUERY, variables: { q: effectiveGithubQuery(settings.githubQuery, settings.prActiveDays) } }),
+      body: JSON.stringify({ query: PR_QUERY, variables: { q: effectiveGithubQuery(settings.githubQuery, settings.windowDays) } }),
     }, 45_000)
   let response: GqlResponse | undefined
   for (let attempt = 0; response === undefined; attempt += 1) {

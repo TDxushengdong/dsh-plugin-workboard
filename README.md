@@ -10,16 +10,18 @@ A DSH plugin that puts **my Jira issues** and **my GitHub pull requests (CI / re
     - *Support tickets & bugs* assigned to me (issue types are configurable)
     - *Assigned to me by others* (reporter is someone else); selected projects are collapsed into their own group
     - *Mentions*: recent comments that @mention me (real mention nodes only; my own and app/bot comments are skipped)
-    - Epics, canceled issues and issues with ignored labels are hidden; done issues stay for 7 days
+    - Epics, canceled issues and issues with ignored labels are hidden
   - **My pull requests** (right), open and merged, grouped as Failing / Running / Open / Merged:
     - labels, review decision, conflicts, behind-base
     - pipeline: GitHub checks -> Jenkins builds (e.g. branch / pr-merge) -> deployments per environment (dev / qa / stg / prd, grouped from GitHub Deployments)
     - **why it failed**, right on the card: GitHub Actions failure annotations plus the failing command from the job log;
       Jenkins failed stages plus console error lines (needs Jenkins credentials); failed deployment descriptions
+  - One **time window** (default 14 days, one two-week sprint) for everything: Jira issues and mentions need activity inside it
+    (done issues only if finished inside it), PRs must have been updated inside it
   - Jira keys found in PR titles or branch names (e.g. `PROJ-123`) link PRs and issues
   - Text filter and a "Needs attention" toggle
 - Settings (gear icon on the board, or Settings > Workboard): Jira site / email / token, support issue types, ignored labels,
-  separate groups, mentions window; GitHub query, active window (default 7 days), token; Jenkins URL; auto refresh
+  separate groups; time window (default 14 days); GitHub query, token; Jenkins URL; auto refresh
 
 ## HTTP API (same origin, served by the host half)
 

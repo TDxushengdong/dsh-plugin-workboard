@@ -63,7 +63,6 @@ interface JiraComment {
 const FIELDS = ['summary', 'status', 'issuetype', 'priority', 'project', 'updated', 'reporter']
 const HIDDEN_TYPES = /^epic$/i
 const CANCELED_STATUS = /^(cancel+ed|won'?t do|rejected)$/i
-const OPEN_OR_RECENT = '(statusCategory != Done OR statusCategoryChangedDate >= -7d)'
 
 const quote = (value: string): string => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 
@@ -120,9 +119,12 @@ export async function fetchJira(
   const labels = splitList(settings.excludedLabels)
   const labelClause = labels.length ? ` AND (labels is EMPTY OR labels not in (${labels.map(quote).join(', ')}))` : ''
 
-  const supportJql = `assignee = currentUser() AND issuetype in (${types}) AND ${OPEN_OR_RECENT}${labelClause} ORDER BY priority DESC, updated DESC`
-  const assignedJql = `assignee = currentUser() AND reporter != currentUser() AND issuetype not in (${types}) AND ${OPEN_OR_RECENT}${labelClause} ORDER BY updated DESC`
-  const mentionJql = `comment ~ ${quote(me.accountId)} AND updated >= -${settings.mentionDays}d${labelClause} ORDER BY updated DESC`
+  // Only issues with activity inside the window; finished ones stay only if they were finished inside it.
+  const days = settings.windowDays
+  const windowClause = `updated >= -${days}d AND (statusCategory != Done OR statusCategoryChangedDate >= -${days}d)`
+  const supportJql = `assignee = currentUser() AND issuetype in (${types}) AND ${windowClause}${labelClause} ORDER BY priority DESC, updated DESC`
+  const assignedJql = `assignee = currentUser() AND reporter != currentUser() AND issuetype not in (${types}) AND ${windowClause}${labelClause} ORDER BY updated DESC`
+  const mentionJql = `comment ~ ${quote(me.accountId)} AND updated >= -${days}d${labelClause} ORDER BY updated DESC`
 
   const [support, assigned, mentionResult] = await Promise.all([
     search(supportJql, 50),
@@ -161,7 +163,7 @@ export async function fetchJira(
   async function fetchMentions(): Promise<{ mentions: JiraMention[]; mentionError?: string }> {
     try {
       const candidates = await search(mentionJql, 30, ['summary', 'status'])
-      const since = Date.now() - settings.mentionDays * 86_400_000
+      const since = Date.now() - days * 86_400_000
       const perIssue = await mapLimit(candidates, 6, async (issue) => {
         const data = await fetchJson<{ comments?: JiraComment[] }>(
           `${base}/rest/api/3/issue/${encodeURIComponent(issue.key)}/comment?orderBy=-created&maxResults=50`,

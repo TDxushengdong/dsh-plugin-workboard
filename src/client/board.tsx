@@ -374,7 +374,10 @@ function Board(props: { store: WorkboardStore }): JSX.Element {
       <div className="wb-body">
         <div className="wb-board">
           <section className="wb-col jira">
-            <div className="wb-col-title"><IconJira />Jira</div>
+            <div className="wb-col-title">
+              <IconJira />Jira
+              {settings ? <span className="wb-pill" title="Only issues with activity inside the time window (settings)">last {settings.windowDays}d</span> : null}
+            </div>
             <div className="wb-scroll">
               <JiraBanner store={store} jira={jira} settings={settings} />
               <Section title="Support tickets & bugs" count={support.length} hot>
@@ -396,7 +399,7 @@ function Board(props: { store: WorkboardStore }): JSX.Element {
                 ))}
                 {assignedCount === 0 ? <div className="wb-empty">Nothing new</div> : null}
               </Section>
-              <Section title={`Mentions (last ${settings?.mentionDays ?? 14}d)`} count={mentions.length}>
+              <Section title="Mentions" count={mentions.length}>
                 {jira?.mentionError ? <div className="wb-banner err">Mentions unavailable: {jira.mentionError}</div> : null}
                 {mentions.map((mention) => <MentionRow key={mention.id} mention={mention} now={now} />)}
                 {mentions.length === 0 && !jira?.mentionError ? <div className="wb-empty">No recent mentions</div> : null}
@@ -406,7 +409,7 @@ function Board(props: { store: WorkboardStore }): JSX.Element {
           <section className="wb-col prs">
             <div className="wb-col-title">
               <IconPr />My pull requests
-              {settings && settings.prActiveDays > 0 ? <span className="wb-pill" title="Only PRs updated within this window">last {settings.prActiveDays}d</span> : null}
+              {settings ? <span className="wb-pill" title="Only PRs updated inside the time window (settings)">last {settings.windowDays}d</span> : null}
               <span className="wb-count">{prs.length}</span>
             </div>
             <div className="wb-scroll">
@@ -650,8 +653,8 @@ function PrCard(props: {
 /* ─────────────────────────── Settings ─────────────────────────── */
 
 type Draft = Pick<PublicSettings,
-  'jiraBaseUrl' | 'jiraEmail' | 'supportIssueTypes' | 'excludedLabels' | 'separateProjects' | 'mentionDays' |
-  'githubQuery' | 'prActiveDays' | 'jenkinsUrl' | 'autoRefresh' | 'refreshMinutes'>
+  'jiraBaseUrl' | 'jiraEmail' | 'supportIssueTypes' | 'excludedLabels' | 'separateProjects' | 'windowDays' |
+  'githubQuery' | 'jenkinsUrl' | 'autoRefresh' | 'refreshMinutes'>
 
 function draftFrom(settings: PublicSettings | undefined): Draft {
   return {
@@ -660,9 +663,8 @@ function draftFrom(settings: PublicSettings | undefined): Draft {
     supportIssueTypes: settings?.supportIssueTypes ?? 'Bug',
     excludedLabels: settings?.excludedLabels ?? '',
     separateProjects: settings?.separateProjects ?? '',
-    mentionDays: settings?.mentionDays ?? 14,
+    windowDays: settings?.windowDays ?? 14,
     githubQuery: settings?.githubQuery ?? DEFAULT_GITHUB_QUERY,
-    prActiveDays: settings?.prActiveDays ?? 7,
     jenkinsUrl: settings?.jenkinsUrl ?? '',
     autoRefresh: settings?.autoRefresh ?? true,
     refreshMinutes: settings?.refreshMinutes ?? 5,
@@ -712,7 +714,21 @@ export function SettingsForm(props: { store: WorkboardStore }): JSX.Element {
 
   return (
     <div className="wb-form wb-root-vars">
-      <h4><IconJira />Jira</h4>
+      <h4><IconBoard size={14} />Time window</h4>
+      <div className="wb-field">
+        <div className="wb-inline">
+          <span>Only show Jira issues, mentions and PRs with activity in the last</span>
+          <input className="wb-input" style={{ width: 70 }} type="number" min={1} max={90} value={draft.windowDays}
+            onChange={(e) => set('windowDays', Number(e.target.value))} />
+          <span>days</span>
+        </div>
+        <small>
+          Default 14 days (one two-week sprint). Jira: updated inside the window, and done issues only if finished inside it.
+          PRs: pushes, comments or reviews inside the window (not applied when the PR query already contains <code>updated:</code>).
+        </small>
+      </div>
+
+      <h4 style={{ marginTop: 10 }}><IconJira />Jira</h4>
       <small className="wb-muted-note">
         Empty fields fall back to <code>ATLASSIAN_SITE_NAME</code> / <code>ATLASSIAN_USER_EMAIL</code> / <code>ATLASSIAN_API_TOKEN</code>
         (or <code>JIRA_URL</code> / <code>JIRA_USERNAME</code> / <code>JIRA_API_TOKEN</code>), read from the app environment or your login shell.
@@ -753,31 +769,12 @@ export function SettingsForm(props: { store: WorkboardStore }): JSX.Element {
         <input className="wb-input" value={draft.separateProjects} onChange={(e) => set('separateProjects', e.target.value)} placeholder="Project keys, e.g. OPS, CHG" />
         <small>Assigned issues from these projects are collapsed into their own group.</small>
       </div>
-      <div className="wb-field">
-        <label>Mentions window</label>
-        <div className="wb-inline">
-          <span>Comments that mention me in the last</span>
-          <input className="wb-input" style={{ width: 70 }} type="number" min={1} max={60} value={draft.mentionDays}
-            onChange={(e) => set('mentionDays', Number(e.target.value))} />
-          <span>days</span>
-        </div>
-      </div>
 
       <h4 style={{ marginTop: 10 }}><IconPr />GitHub</h4>
       <div className="wb-field">
         <label>PR search query</label>
         <textarea className="wb-input" value={draft.githubQuery} onChange={(e) => set('githubQuery', e.target.value)} />
         <small>GitHub search syntax, e.g. append <code>org:your-org</code>. Closed-unmerged PRs are hidden. <a href="#" onClick={(e) => { e.preventDefault(); set('githubQuery', DEFAULT_GITHUB_QUERY) }}>Reset to default</a></small>
-      </div>
-      <div className="wb-field">
-        <label>Active window</label>
-        <div className="wb-inline">
-          <span>Only PRs updated in the last</span>
-          <input className="wb-input" style={{ width: 70 }} type="number" min={0} max={365} value={draft.prActiveDays}
-            onChange={(e) => set('prActiveDays', Number(e.target.value))} />
-          <span>days</span>
-        </div>
-        <small>Updates include pushes, comments and reviews. 0 = no limit. Ignored when the query already contains <code>updated:</code>.</small>
       </div>
       <div className="wb-field">
         <label>Personal access token (optional){current?.hasGithubToken ? <span className="wb-pill ok" style={{ marginLeft: 6 }}>Saved</span> : null}</label>

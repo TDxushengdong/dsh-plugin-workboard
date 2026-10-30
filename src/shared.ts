@@ -30,11 +30,12 @@ export interface WorkboardSettings {
   excludedLabels: string
   /** Comma-separated project keys listed in their own collapsed group under "Assigned to me". */
   separateProjects: string
-  /** How far back to look for comments that mention me (days, 1-60). */
-  mentionDays: number
+  /**
+   * Time window in days (1-90, default 14 = one two-week sprint) applied to everything on the board:
+   * Jira issues and mentions must have activity inside it, PRs must have been updated inside it.
+   */
+  windowDays: number
   githubQuery: string
-  /** Only show PRs updated within this many days (0 = no limit). */
-  prActiveDays: number
   /** Jenkins base URL. Credentials are only ever sent to this origin. */
   jenkinsUrl: string
   autoRefresh: boolean
@@ -63,9 +64,8 @@ export const DEFAULT_SETTINGS: WorkboardSettings = {
   supportIssueTypes: 'Bug',
   excludedLabels: '',
   separateProjects: '',
-  mentionDays: 14,
+  windowDays: 14,
   githubQuery: DEFAULT_GITHUB_QUERY,
-  prActiveDays: 7,
   jenkinsUrl: '',
   autoRefresh: true,
   refreshMinutes: 5,
@@ -257,9 +257,8 @@ export function normalizeSettings(raw: unknown): WorkboardSettings {
     supportIssueTypes: normalizeList(input.supportIssueTypes, d.supportIssueTypes) || d.supportIssueTypes,
     excludedLabels: normalizeList(input.excludedLabels, d.excludedLabels),
     separateProjects: normalizeList(input.separateProjects, d.separateProjects, true),
-    mentionDays: int(input.mentionDays, d.mentionDays, 1, 60),
+    windowDays: int(input.windowDays, d.windowDays, 1, 90),
     githubQuery: str(input.githubQuery, d.githubQuery) || d.githubQuery,
-    prActiveDays: int(input.prActiveDays, d.prActiveDays, 0, 365),
     jenkinsUrl: url(input.jenkinsUrl),
     autoRefresh: typeof input.autoRefresh === 'boolean' ? input.autoRefresh : d.autoRefresh,
     refreshMinutes: int(input.refreshMinutes, d.refreshMinutes, 1, 120),
