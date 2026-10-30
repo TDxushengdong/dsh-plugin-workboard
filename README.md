@@ -25,11 +25,40 @@ A DSH plugin that puts **my Jira issues** and **my GitHub pull requests (CI / re
 - Settings (gear icon on the board, or Settings > Workboard): Jira site / email / token, support issue types, ignored labels,
   ignored projects; time window (default 14 days); GitHub query, include merged PRs (default off), token; Jenkins URL; auto refresh
 
+## IM notifications (optional, through DSH-IM)
+
+When the DSH-IM plugin (`@xmanrui/dsh-im`) is loaded in the same DSH, the board can push new events to an IM chat
+(Feishu, Slack, Telegram, ...). It is an optional integration: without DSH-IM nothing changes and nothing fails; the
+settings section just says that DSH-IM is not loaded.
+
+1. In DSH-IM (Settings > IM Bot), create a delivery target for the chat that should receive the messages.
+2. In Workboard settings > IM notifications, enable it, pick the bot and the target, choose the events and press
+   "Send test message".
+
+Events: a PR that starts failing (with the failing checks and reason), a Jira issue newly assigned to me, a new comment
+that mentions me. Each event is sent once (the announced state is kept in `notify-state.json`, so restarts do not repeat
+messages and the first run only records the current state); events from one refresh are combined into one Markdown
+message. A changed failure on the same PR, or a PR failing again after being fixed, is a new event. Sends are not
+retried, following DSH-IM's delivery semantics. Notifications are sent by the DSH host, so DSH has to be running.
+
+## Authentication
+
+| Source | Method |
+|---|---|
+| Jira | Basic auth (email + [API token](https://id.atlassian.com/manage-profile/security/api-tokens)). Each empty settings field falls back to `ATLASSIAN_SITE_NAME` / `ATLASSIAN_USER_EMAIL` / `ATLASSIAN_API_TOKEN` (or `JIRA_URL` / `JIRA_USERNAME` / `JIRA_API_TOKEN`) from the app environment, then from an interactive login shell (apps launched from the Dock do not inherit shell rc exports). `/rest/api/3/myself` is called first, because Jira answers bad credentials as an anonymous user with an empty result instead of an error. |
+| GitHub | Settings token, then `GITHUB_TOKEN` / `GH_TOKEN`, then `gh auth token` (default, no setup needed). |
+| Jenkins | `KCI_USERNAME` / `KCI_TOKEN` or `JENKINS_USER` / `JENKINS_API_TOKEN` from the environment or login shell, plus the Jenkins URL in settings (or `KCI_URL` / `JENKINS_URL`). Credentials are only sent to that origin. Without them the board still shows each build's status and link. |
+
+Tokens are stored only in `$DSH_HOME/plugins/dsh-plugin-workboard/settings.json` (mode 600) and are never returned by the HTTP API.
+The cached snapshot lives next to it in `data.json` (IM notification state in `notify-state.json`); logs go to `$DSH_HOME/super-injector/dsh-plugin-workboard.log`.
+
 ## HTTP API (same origin, served by the host half)
 
 - `GET /api/dsh-plugin-workboard/data`: snapshot and public settings
 - `GET`/`PUT /api/dsh-plugin-workboard/settings`
 - `POST /api/dsh-plugin-workboard/refresh`: refresh synchronously and return the latest data
+- `GET /api/dsh-plugin-workboard/im`: DSH-IM availability, bots and targets (no routes or credentials)
+- `POST /api/dsh-plugin-workboard/im/test`: send a test message (`{ botId?, targetId? }`, defaults to the saved ones)
 
 ## Development
 
