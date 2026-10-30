@@ -80,8 +80,8 @@ const clip = (text: string, max: number): string => {
 const repoShort = (repo: string): string => repo.split('/').pop() ?? repo
 
 /** One Markdown message for a batch of events. */
-export function formatMessage(events: NotifyEvent[], jenkinsLabel: string): string {
-  const lines: string[] = ['**Workboard**', '']
+export function formatMessage(events: NotifyEvent[], jenkinsLabel: string, title = 'Workboard'): string {
+  const lines: string[] = [`**${title}**`, '']
   for (const event of events) {
     if (event.kind === 'failure') {
       const { pr } = event

@@ -38,7 +38,8 @@ settings section just says that DSH-IM is not loaded.
 Events: a PR that starts failing (with the failing checks and reason), a Jira issue newly assigned to me, a new comment
 that mentions me. Each event is sent once (the announced state is kept in `notify-state.json`, so restarts do not repeat
 messages and the first run only records the current state); events from one refresh are combined into one Markdown
-message. A changed failure on the same PR, or a PR failing again after being fixed, is a new event. Sends are not
+message. A changed failure on the same PR, or a PR failing again after being fixed, is a new event. When notifications
+are switched on (or pointed at another chat), the PRs that are failing at that moment are sent once right away. Sends are not
 retried, following DSH-IM's delivery semantics. Notifications are sent by the DSH host, so DSH has to be running.
 
 ## Authentication

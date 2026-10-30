@@ -162,6 +162,29 @@ export function apply(ctx: Context): void {
     }
   }
 
+  /**
+   * When notifications are switched on (or pointed at another chat), send what is failing right now once,
+   * so an existing failure is not silently skipped by the "only new events" rule.
+   */
+  const sendCurrentFailures = async (): Promise<void> => {
+    const current = settings
+    const failing = snapshot?.github.items.filter((pr) => pr.overall === 'failure') ?? []
+    if (!dshIm || !current.imEnabled || !current.imNotifyFailures || failing.length === 0 || !current.imBotId || !current.imTargetId) return
+    try {
+      const text = formatMessage(failing.map((pr) => ({ kind: 'failure' as const, pr })), snapshot?.github.jenkinsLabel ?? 'Jenkins',
+        'Workboard: currently failing')
+      await dshIm.send(current.imBotId, current.imTargetId, text, { format: 'markdown', signal: AbortSignal.timeout(30_000) })
+      imLast = { at: new Date().toISOString(), ok: true, events: failing.length }
+      log(`IM notification sent for ${failing.length} currently failing PR(s)`)
+    } catch (error) {
+      const code = (error as { code?: string }).code
+      imLast = { at: new Date().toISOString(), ok: false, events: failing.length, error: `${code ? `${code}: ` : ''}${errorText(error)}` }
+      log(`IM notification failed: ${imLast.error}`)
+    }
+    // Remember them as announced, so the next refresh does not send them again.
+    if (snapshot) writeNotifyState(diff(snapshot, readNotifyState() ?? { version: 1, failing: [], issues: [], mentions: [] }).next)
+  }
+
   const imStatus = async (): Promise<ImStatus> => {
     if (!dshIm) return { available: false, bots: [], last: imLast }
     try {
@@ -308,9 +331,12 @@ export function apply(ctx: Context): void {
             const sourceKey = (value: StoredSettings): string => JSON.stringify(
               Object.entries(value).filter(([key]) => key !== 'autoRefresh' && key !== 'refreshMinutes' && !key.startsWith('im')))
             const sourcesChanged = sourceKey(merged) !== sourceKey(settings)
+            const imActivated = merged.imEnabled &&
+              (!settings.imEnabled || merged.imBotId !== settings.imBotId || merged.imTargetId !== settings.imTargetId)
             settings = merged
             writeSettings(merged)
             if (sourcesChanged) void refresh(true)
+            if (imActivated) void sendCurrentFailures()
             sendJson(res, 200, publicSettings())
           } catch (error) {
             sendJson(res, 400, { error: 'INVALID_SETTINGS', message: errorText(error) })
