@@ -87,9 +87,16 @@ The pet is the dark figure of an icon image, recolored per state (`pet/install.s
 DeepSeek Harness app icon when that app is installed; the image is read at runtime and not shipped in this repo).
 Without an icon a simple drawn cat is used.
 
+Instead of one recolored icon, the pet can show a full-color image per state (`happy`, `alarm`, `watching`, `excited`,
+`confused`): `pet/install.sh --mood-images <dir>`. A light background around each image is removed automatically.
+`pet/fetch-blue-fish-stickers.sh` downloads such a set from the fan-made
+[Blue Fish Archive](https://github.com/EDMOK/blue-fish-archive) (DeepSeek whale girl stickers; redesign licensed
+CC BY-NC-SA 4.0, non-commercial; credits are written next to the downloaded files). The images stay on your machine
+and are not part of this repository.
+
 | Pet | Meaning |
 |---|---|
-| blue (green cat) | all good |
+| blue (green cat; "big fat fish" sticker) | all good |
 | red, shaking, sweat drop, badge `PR n` | n of my PRs are failing (CI, Jenkins or deployment) and I have not marked them as read |
 | amber, `...`, gray badge `PR n` | PRs are still failing but already marked as read; a new kind of failure turns it red again |
 | bright blue, jumping, sparkle, badges `+n` / `@n` | new issues assigned to me / new Jira mentions |

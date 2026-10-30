@@ -7,6 +7,8 @@
 # Usage: pet/install.sh [--dsh-home <dir>] [--node <path>] [--open-app <path.app>] [--icon <image>]
 # --icon: an image whose dark figure becomes the pet (recolored per state). Defaults to the DeepSeek Harness
 #         app icon when that app is installed; the image is read at runtime and never copied into this repo.
+# --mood-images <dir>: a directory with one full-color image per state (happy, alarm, watching, excited, confused;
+#         any image extension), shown instead of the icon. pet/fetch-blue-fish-stickers.sh downloads such a set.
 # The plugin must be built first (lib/cli.js), e.g. `pnpm run build`.
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -15,6 +17,7 @@ DSH_HOME_ARG="${DSH_HOME:-$HOME/.dsh}"
 NODE_BIN=""
 OPEN_APP=""
 ICON=""
+MOOD_DIR=""
 for candidate in "/Applications/DeepSeek Harness.app/Contents/Resources/icon.png" "$HOME/Applications/DeepSeek Harness.app/Contents/Resources/icon.png"; do
   [ -z "$ICON" ] && [ -f "$candidate" ] && ICON="$candidate"
 done
@@ -24,6 +27,7 @@ while [ $# -gt 0 ]; do
     --node) NODE_BIN="$2"; shift 2 ;;
     --open-app) OPEN_APP="$2"; shift 2 ;;
     --icon) ICON="$2"; shift 2 ;;
+    --mood-images) MOOD_DIR="$2"; shift 2 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
@@ -40,12 +44,21 @@ cp -R "$DIR/build/WorkboardPet.app" "$HOME/Applications/WorkboardPet.app"
 
 CONFIG_DIR="$HOME/.config/workboard-pet"
 mkdir -p "$CONFIG_DIR"
-NODE_BIN="$NODE_BIN" CLI="$ROOT/lib/cli.js" DSH_HOME_ARG="$DSH_HOME_ARG" OPEN_APP="$OPEN_APP" ICON="$ICON" CONFIG="$CONFIG_DIR/config.json" \
+NODE_BIN="$NODE_BIN" CLI="$ROOT/lib/cli.js" DSH_HOME_ARG="$DSH_HOME_ARG" OPEN_APP="$OPEN_APP" ICON="$ICON" MOOD_DIR="$MOOD_DIR" CONFIG="$CONFIG_DIR/config.json" \
   "$NODE_BIN" -e '
     const fs = require("fs")
     const config = { node: process.env.NODE_BIN, cli: process.env.CLI, dshHome: process.env.DSH_HOME_ARG, refreshMinutes: 5 }
     if (process.env.OPEN_APP) config.openAppPath = process.env.OPEN_APP
     if (process.env.ICON) config.iconPath = process.env.ICON
+    if (process.env.MOOD_DIR) {
+      const path = require("path")
+      const images = {}
+      for (const file of fs.readdirSync(process.env.MOOD_DIR)) {
+        const mood = path.parse(file).name
+        if (["happy", "alarm", "watching", "excited", "confused"].includes(mood)) images[mood] = path.join(process.env.MOOD_DIR, file)
+      }
+      if (Object.keys(images).length) config.moodImages = images
+    }
     fs.writeFileSync(process.env.CONFIG, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 })
   '
 

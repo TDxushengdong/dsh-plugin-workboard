@@ -22,6 +22,8 @@ struct PetConfig: Decodable {
     let openAppPath: String?
     /// Optional image (e.g. an app icon) whose dark silhouette becomes the pet; recolored per mood.
     let iconPath: String?
+    /// Optional full-color image per mood ("happy", "alarm", "watching", "excited", "confused"); takes precedence over iconPath.
+    let moodImages: [String: String]?
 }
 
 struct Snapshot: Decodable {
@@ -306,6 +308,86 @@ final class SilhouetteArt {
 /// Set from the config when an icon is available; otherwise the drawn cat is used.
 var silhouette: SilhouetteArt?
 
+/// Full-color sticker per mood. A light, unsaturated background connected to the image border is removed,
+/// and the result is cropped to its content.
+final class StickerArt {
+    private var images: [String: NSImage] = [:]
+
+    init?(paths: [String: String]) {
+        for (mood, path) in paths {
+            if let image = Self.load(path) { images[mood] = image }
+        }
+        if images.isEmpty { return nil }
+    }
+
+    func image(for mood: Mood) -> NSImage? {
+        let key: String
+        switch mood {
+        case .happy, .loading: key = "happy"
+        case .alarm: key = "alarm"
+        case .watching: key = "watching"
+        case .excited: key = "excited"
+        case .confused: key = "confused"
+        }
+        return images[key] ?? images["happy"] ?? images.values.first
+    }
+
+    private static func load(_ path: String, maxSide: Int = 320) -> NSImage? {
+        guard let source = NSImage(contentsOfFile: path),
+              let cg = source.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let scale = min(1, CGFloat(maxSide) / CGFloat(max(cg.width, cg.height)))
+        let w = max(1, Int(CGFloat(cg.width) * scale)), h = max(1, Int(CGFloat(cg.height) * scale))
+        var px = [UInt8](repeating: 0, count: w * h * 4)
+        guard let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        // Background = near-white / light-gray pixels reachable from the border.
+        func isBackground(_ i: Int) -> Bool {
+            let a = Int(px[i * 4 + 3])
+            if a < 16 { return true }
+            let r = Int(px[i * 4]), g = Int(px[i * 4 + 1]), b = Int(px[i * 4 + 2])
+            return min(r, g, b) > 218 * a / 255 && max(r, g, b) - min(r, g, b) < 16
+        }
+        var bg = [Bool](repeating: false, count: w * h)
+        var stack: [Int] = []
+        for x in 0..<w { stack.append(x); stack.append((h - 1) * w + x) }
+        for y in 0..<h { stack.append(y * w); stack.append(y * w + w - 1) }
+        while let i = stack.popLast() {
+            if bg[i] || !isBackground(i) { continue }
+            bg[i] = true
+            let x = i % w, y = i / w
+            if x > 0 { stack.append(i - 1) }
+            if x < w - 1 { stack.append(i + 1) }
+            if y > 0 { stack.append(i - w) }
+            if y < h - 1 { stack.append(i + w) }
+        }
+        var minX = w, minY = h, maxX = -1, maxY = -1
+        for i in 0..<(w * h) {
+            if bg[i] {
+                px[i * 4] = 0; px[i * 4 + 1] = 0; px[i * 4 + 2] = 0; px[i * 4 + 3] = 0
+                continue
+            }
+            let x = i % w, y = i / w
+            // Soften the cut edge: pixels next to removed background get half opacity when they are light.
+            let nearBg = (x > 0 && bg[i - 1]) || (x < w - 1 && bg[i + 1]) || (y > 0 && bg[i - w]) || (y < h - 1 && bg[i + w])
+            if nearBg && Int(px[i * 4]) + Int(px[i * 4 + 1]) + Int(px[i * 4 + 2]) > 600 {
+                for c in 0..<4 { px[i * 4 + c] = px[i * 4 + c] / 2 }
+            }
+            minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
+        }
+        guard maxX > minX, maxY > minY else { return nil }
+        guard let cut = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage(),
+              // CGImage rows start at the top; the scan above used the same row order.
+              let cropped = cut.cropping(to: CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)) else { return nil }
+        return NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
+    }
+}
+
+var stickers: StickerArt?
+
 final class PetView: NSView {
     var state: PetState
     var onClick: (() -> Void)?
@@ -389,6 +471,22 @@ final class PetView: NSView {
         (text as NSString).draw(at: NSPoint(x: x + (w - size.width) / 2, y: point.y + (h - size.height) / 2), withAttributes: attrs)
     }
 
+    private func drawSticker(_ image: NSImage, mood: Mood, cx: CGFloat, baseY: CGFloat) {
+        let maxW = bounds.width - 8, maxH = bounds.height - 30
+        let k = min(maxW / image.size.width, maxH / image.size.height)
+        let w = image.size.width * k, h = image.size.height * k
+        let jump = mood == .excited ? abs(sin(phase * 1.6)) * 6 : 0
+        let tilt = (mood == .alarm ? sin(phase * 7) * 2.5 : sin(phase * 0.8) * 2.5) * .pi / 180
+        NSGraphicsContext.saveGraphicsState()
+        let transform = NSAffineTransform()
+        transform.translateX(by: cx, yBy: baseY + h / 2 + jump)
+        transform.rotate(byRadians: tilt)
+        transform.concat()
+        image.draw(in: NSRect(x: -w / 2, y: -h / 2, width: w, height: h), from: .zero, operation: .sourceOver,
+                   fraction: mood == .loading ? 0.55 : 1)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
     private func drawSilhouette(_ art: SilhouetteArt, mood: Mood, cx: CGFloat, baseY: CGFloat) {
         let tint: NSColor
         switch mood {
@@ -458,7 +556,9 @@ final class PetView: NSView {
         color(0x000000, 0.18).setFill()
         NSBezierPath(ovalIn: NSRect(x: bounds.midX - 26, y: 4, width: 52, height: 9 - bob * 0.4)).fill()
 
-        if let art = silhouette {
+        if let set = stickers, let image = set.image(for: mood) {
+            drawSticker(image, mood: mood, cx: cx, baseY: baseY)
+        } else if let art = silhouette {
             drawSilhouette(art, mood: mood, cx: cx, baseY: baseY)
         } else {
         // Ears.
@@ -645,7 +745,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         loadConfig()
-        if let path = config?.iconPath { silhouette = SilhouetteArt(path: path) }
+        if let images = config?.moodImages { stickers = StickerArt(paths: images) }
+        if stickers == nil, let path = config?.iconPath { silhouette = SilhouetteArt(path: path) }
         buildWindows()
         Timer.scheduledTimer(withTimeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in self?.petView.tick() }
         let minutes = max(1, config?.refreshMinutes ?? 5)
@@ -669,7 +770,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func buildWindows() {
-        let size = NSSize(width: 112, height: 108)
+        let size = stickers != nil ? NSSize(width: 132, height: 140) : NSSize(width: 112, height: 108)
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         var origin = NSPoint(x: screen.maxX - size.width - 24, y: screen.minY + 24)
         if let saved = UserDefaults.standard.array(forKey: "origin") as? [Double], saved.count == 2 {
@@ -938,13 +1039,17 @@ func renderPreview(to path: String) {
        let config = try? JSONDecoder().decode(PetConfig.self, from: data), let icon = config.iconPath {
         silhouette = SilhouetteArt(path: icon)
     }
+    if let data = FileManager.default.contents(atPath: AppDelegate.configPath),
+       let config = try? JSONDecoder().decode(PetConfig.self, from: data), let images = config.moodImages {
+        stickers = StickerArt(paths: images)
+    }
     func snapshot(_ json: String) -> Snapshot? { try? JSONDecoder().decode(Snapshot.self, from: Data(json.utf8)) }
     let future = isoFormatter.string(from: Date().addingTimeInterval(3600))
     let failing = #"{"jira":{"ok":true,"items":[],"mentions":[]},"github":{"ok":true,"jenkinsLabel":"CI","items":[{"id":"p1","repo":"org/app","number":12,"title":"t","url":"u","overall":"failure","ciState":"success","jenkins":[{"name":"pr-merge","state":"error","url":null}],"failures":[]}]}}"#
     let excited = #"{"jira":{"ok":true,"items":[{"key":"PROJ-9","url":"u","summary":"s","status":"To Do","statusCategory":"new","bucket":"assigned","reporter":"Ann"}],"mentions":[{"id":"m1","issueKey":"PROJ-1","issueSummary":"s","commentUrl":"u","author":"Ann","created":"\#(future)","excerpt":"hi"}]},"github":{"ok":true,"items":[]}}"#
     let happy = #"{"jira":{"ok":true,"items":[],"mentions":[]},"github":{"ok":true,"items":[]}}"#
     let cases: [(String?, String?, Bool)] = [(happy, nil, false), (failing, nil, false), (failing, nil, true), (excited, nil, false), (nil, "offline", false)]
-    let cell = NSSize(width: 112, height: 108)
+    let cell = stickers != nil ? NSSize(width: 132, height: 140) : NSSize(width: 112, height: 108)
     let bubbleText = "CI pr-merge failed\napp#12\nThis commit cannot be built"
     let bubbleSize = BubbleView.size(for: bubbleText)
     let canvas = NSImage(size: NSSize(width: cell.width * 5 + 40 + bubbleSize.width, height: max(cell.height, bubbleSize.height) + 20))
@@ -974,6 +1079,35 @@ func renderPreview(to path: String) {
     if let tiff = canvas.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
         try? png.write(to: URL(fileURLWithPath: path))
     }
+}
+
+/// Debugging aid: draw every processed sticker on a dark background to check the background removal.
+func renderStickerCheck(to path: String) {
+    _ = NSApplication.shared
+    guard let data = FileManager.default.contents(atPath: AppDelegate.configPath),
+          let config = try? JSONDecoder().decode(PetConfig.self, from: data), let paths = config.moodImages,
+          let set = StickerArt(paths: paths) else { return }
+    let moods: [Mood] = [.happy, .alarm, .watching, .excited, .confused]
+    let cell: CGFloat = 200
+    let canvas = NSImage(size: NSSize(width: cell * CGFloat(moods.count), height: cell))
+    canvas.lockFocus()
+    NSColor(srgbRed: 0.18, green: 0.32, blue: 0.36, alpha: 1).setFill()
+    NSRect(origin: .zero, size: canvas.size).fill()
+    for (i, mood) in moods.enumerated() {
+        guard let image = set.image(for: mood) else { continue }
+        let k = min((cell - 16) / image.size.width, (cell - 16) / image.size.height)
+        image.draw(in: NSRect(x: CGFloat(i) * cell + (cell - image.size.width * k) / 2, y: (cell - image.size.height * k) / 2,
+                              width: image.size.width * k, height: image.size.height * k))
+    }
+    canvas.unlockFocus()
+    if let tiff = canvas.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+        try? png.write(to: URL(fileURLWithPath: path))
+    }
+}
+
+if let index = CommandLine.arguments.firstIndex(of: "--render-stickers"), index + 1 < CommandLine.arguments.count {
+    renderStickerCheck(to: CommandLine.arguments[index + 1])
+    exit(0)
 }
 
 if let index = CommandLine.arguments.firstIndex(of: "--render-preview"), index + 1 < CommandLine.arguments.count {
