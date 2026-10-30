@@ -20,6 +20,7 @@ A DSH plugin that puts **my Jira issues** and **my GitHub pull requests (CI / re
   - One **time window** (default 14 days, one two-week sprint) for everything: Jira issues and mentions need activity inside it
     (done issues only if finished inside it), PRs must have been updated inside it
   - Jira keys found in PR titles or branch names (e.g. `PROJ-123`) link PRs and issues
+  - Every Jira list and PR group is collapsible; the collapsed state is remembered
   - Text filter and a "Needs attention" toggle
 - Settings (gear icon on the board, or Settings > Workboard): Jira site / email / token, support issue types, ignored labels,
   ignored projects; time window (default 14 days); GitHub query, include merged PRs (default off), token; Jenkins URL; auto refresh

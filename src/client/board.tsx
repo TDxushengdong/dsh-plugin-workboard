@@ -61,7 +61,6 @@ export const WORKBOARD_CSS = `
 .wb-card.fail{border-left:3px solid var(--wb-fail)}
 .wb-card.compact{padding:8px 10px;gap:4px}
 .wb-pr-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(400px,1fr));gap:10px;align-items:start}
-.wb-group-label{grid-column:1 / -1;font-size:11px;font-weight:650;color:var(--wb-muted);padding:6px 2px 0;display:flex;align-items:center;gap:6px;text-transform:uppercase;letter-spacing:.04em}
 .wb-row{display:flex;align-items:center;gap:6px;min-width:0}
 .wb-key{font-size:11.5px;font-weight:650;color:var(--wb-muted);text-decoration:none;font-variant-numeric:tabular-nums;white-space:nowrap}
 .wb-key:hover{color:var(--dsw-alias-brand-primary,#3b6ef6);text-decoration:underline}
@@ -252,11 +251,44 @@ function labelStyle(color: string | undefined): Record<string, string> {
   }
 }
 
-function Section(props: { title: ReactNode; count: number; hot?: boolean; defaultOpen?: boolean; children: ReactNode }): JSX.Element {
-  const [open, setOpen] = useState(props.defaultOpen ?? true)
+const COLLAPSE_KEY = 'dsh-plugin-workboard:collapsed-sections'
+
+function readCollapsed(): Record<string, boolean> {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(COLLAPSE_KEY) ?? '{}') as unknown
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, boolean>) : {}
+  } catch {
+    return {}
+  }
+}
+
+/** Collapsible section; the open/closed state is remembered per `id` across board openings. */
+function Section(props: {
+  id: string
+  title: ReactNode
+  count: number
+  hot?: boolean
+  defaultOpen?: boolean
+  children: ReactNode
+}): JSX.Element {
+  const [open, setOpen] = useState(() => {
+    const stored = typeof window === 'undefined' ? undefined : readCollapsed()[props.id]
+    return stored === undefined ? props.defaultOpen ?? true : !stored
+  })
+  const toggle = (): void => {
+    setOpen((value) => {
+      const next = !value
+      try {
+        window.localStorage.setItem(COLLAPSE_KEY, JSON.stringify({ ...readCollapsed(), [props.id]: !next }))
+      } catch {
+        /* storage unavailable: keep the state in memory only */
+      }
+      return next
+    })
+  }
   return (
     <div className="wb-section">
-      <button type="button" className={`wb-section-head${open ? '' : ' collapsed'}`} onClick={() => setOpen((v) => !v)}>
+      <button type="button" className={`wb-section-head${open ? '' : ' collapsed'}`} onClick={toggle}>
         <span className="chev">▾</span>{props.title}
         <span className={`wb-count${props.hot && props.count > 0 ? ' hot' : ''}`}>{props.count}</span>
       </button>
@@ -392,19 +424,19 @@ function Board(props: { store: WorkboardStore }): JSX.Element {
             </div>
             <div className="wb-scroll">
               <JiraBanner store={store} jira={jira} settings={settings} />
-              <Section title="Support tickets & bugs" count={support.length} hot>
+              <Section id="jira-support" title="Support tickets & bugs" count={support.length} hot>
                 {support.map((issue) => (
                   <IssueRow key={issue.key} issue={issue} prs={prsByKey.get(issue.key) ?? []} highlight={highlight === issue.key} now={now} />
                 ))}
                 {support.length === 0 ? <div className="wb-empty">Nothing assigned to you</div> : null}
               </Section>
-              <Section title="Assigned to me by others" count={assigned.length}>
+              <Section id="jira-assigned" title="Assigned to me by others" count={assigned.length}>
                 {assigned.map((issue) => (
                   <IssueRow key={issue.key} issue={issue} prs={prsByKey.get(issue.key) ?? []} highlight={highlight === issue.key} now={now} showReporter />
                 ))}
                 {assigned.length === 0 ? <div className="wb-empty">Nothing new</div> : null}
               </Section>
-              <Section title={<>Mentions{newMentions > 0 ? <span className="wb-new">{newMentions} new</span> : null}</>} count={mentions.length}>
+              <Section id="jira-mentions" title={<>Mentions{newMentions > 0 ? <span className="wb-new">{newMentions} new</span> : null}</>} count={mentions.length}>
                 {jira?.mentionError ? <div className="wb-banner err">Mentions unavailable: {jira.mentionError}</div> : null}
                 {mentions.map((mention) => (
                   <MentionRow key={mention.id} mention={mention} now={now} isNew={Date.parse(mention.created) > state.previousSeenAt} />
@@ -424,15 +456,17 @@ function Board(props: { store: WorkboardStore }): JSX.Element {
               {github && !github.ok ? (
                 <div className="wb-banner err">GitHub fetch failed: {github.error}{github.fetchedAt ? ` (showing data from ${relativeTime(github.fetchedAt, now)})` : ''}</div>
               ) : null}
-              <div className="wb-pr-grid">
-                {prGroups.filter((g) => g.items.length > 0).map((group) => [
-                  <div key={`label-${group.label}`} className="wb-group-label">{group.label} · {group.items.length}</div>,
-                  ...group.items.map((pr) => (
-                    <PrCard key={pr.id} pr={pr} now={now} jiraBase={jira?.site} jiraKeys={jiraKeys} onFocusKey={focusKey}
-                      jenkinsLabel={github?.jenkinsLabel ?? 'Jenkins'} />
-                  )),
-                ])}
-              </div>
+              {prGroups.filter((g) => g.items.length > 0).map((group) => (
+                <Section key={group.label} id={`pr-${group.label.toLowerCase()}`} title={group.label} count={group.items.length}
+                  hot={group.label === 'Failing'} defaultOpen={group.label !== 'Merged'}>
+                  <div className="wb-pr-grid">
+                    {group.items.map((pr) => (
+                      <PrCard key={pr.id} pr={pr} now={now} jiraBase={jira?.site} jiraKeys={jiraKeys} onFocusKey={focusKey}
+                        jenkinsLabel={github?.jenkinsLabel ?? 'Jenkins'} />
+                    ))}
+                  </div>
+                </Section>
+              ))}
               {prs.length === 0 ? <div className="wb-empty">{snapshot ? 'No matching PRs' : state.refreshing ? 'Fetching...' : 'No data yet, click Refresh'}</div> : null}
             </div>
           </section>
