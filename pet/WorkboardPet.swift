@@ -1,0 +1,795 @@
+// Workboard Pet: a small always-on-top desktop pet that shows the Workboard state without opening DSH.
+//
+//   happy (green)   everything is fine
+//   alarm (red)     at least one of my PRs is failing (CI / Jenkins / deployment); badge "PR n"
+//   excited (blue)  someone assigned me an issue or mentioned me in Jira; badges "+n" / "@n"
+//   confused (gray) the last refresh failed
+//
+// Data comes from the plugin CLI (node lib/cli.js), configured in ~/.config/workboard-pet/config.json:
+//   { "node": "/path/to/node", "cli": "/path/to/lib/cli.js", "dshHome": "/path/to/dsh/home", "refreshMinutes": 5 }
+// Click the pet for the list (items open in the browser), drag it anywhere, right-click for the same menu.
+
+import AppKit
+
+// MARK: - Config and data
+
+struct PetConfig: Decodable {
+    let node: String
+    let cli: String
+    let dshHome: String?
+    let refreshMinutes: Double?
+    let openAppPath: String?
+}
+
+struct Snapshot: Decodable {
+    let generatedAt: String?
+    let jira: JiraPart?
+    let github: GithubPart?
+    let fatal: String?
+}
+
+struct JiraPart: Decodable {
+    let ok: Bool
+    let error: String?
+    let items: [Issue]
+    let mentions: [Mention]
+}
+
+struct Issue: Decodable {
+    let key: String
+    let url: String
+    let summary: String
+    let status: String
+    let statusCategory: String
+    let bucket: String
+    let reporter: String?
+}
+
+struct Mention: Decodable {
+    let id: String
+    let issueKey: String
+    let issueSummary: String
+    let commentUrl: String
+    let author: String
+    let created: String
+    let excerpt: String
+}
+
+struct GithubPart: Decodable {
+    let ok: Bool
+    let error: String?
+    let jenkinsLabel: String?
+    let items: [PullRequest]
+}
+
+struct PullRequest: Decodable {
+    let id: String
+    let repo: String
+    let number: Int
+    let title: String
+    let url: String
+    let overall: String
+    let ciState: String
+    let jenkins: [Build]
+    let failures: [Failure]
+}
+
+struct Build: Decodable {
+    let name: String
+    let state: String
+    let url: String?
+}
+
+struct Failure: Decodable {
+    let source: String
+    let summary: String
+    let url: String?
+}
+
+enum Mood {
+    case loading, happy, alarm, excited, confused
+}
+
+private let isoFormatter: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f
+}()
+
+func parseDate(_ value: String) -> Date? {
+    if let d = isoFormatter.date(from: value) { return d }
+    return ISO8601DateFormatter().date(from: value)
+}
+
+func clip(_ text: String, _ max: Int) -> String {
+    let flat = text.replacingOccurrences(of: "\n", with: " ")
+    return flat.count > max ? String(flat.prefix(max - 1)) + "…" : flat
+}
+
+func relative(_ date: Date?) -> String {
+    guard let date else { return "-" }
+    let s = Int(Date().timeIntervalSince(date))
+    if s < 60 { return "just now" }
+    if s < 3600 { return "\(s / 60)m ago" }
+    if s < 86400 { return "\(s / 3600)h ago" }
+    return "\(s / 86400)d ago"
+}
+
+// MARK: - State
+
+final class PetState {
+    private let defaults = UserDefaults.standard
+    var snapshot: Snapshot?
+    var lastError: String?
+    var lastRefresh: Date?
+    var refreshing = false
+
+    var seenIssueKeys: Set<String> {
+        get { Set(defaults.stringArray(forKey: "seenIssueKeys") ?? []) }
+        set { defaults.set(Array(newValue), forKey: "seenIssueKeys") }
+    }
+    var mentionsSeenAt: Date {
+        get { Date(timeIntervalSince1970: defaults.double(forKey: "mentionsSeenAt")) }
+        set { defaults.set(newValue.timeIntervalSince1970, forKey: "mentionsSeenAt") }
+    }
+    var knownFailing: Set<String> {
+        get { Set(defaults.stringArray(forKey: "knownFailing") ?? []) }
+        set { defaults.set(Array(newValue), forKey: "knownFailing") }
+    }
+    var initialized: Bool {
+        get { defaults.bool(forKey: "initialized") }
+        set { defaults.set(newValue, forKey: "initialized") }
+    }
+
+    var failingPRs: [PullRequest] { snapshot?.github?.items.filter { $0.overall == "failure" } ?? [] }
+    var openIssues: [Issue] { snapshot?.jira?.items.filter { $0.statusCategory != "done" } ?? [] }
+    var newIssues: [Issue] { openIssues.filter { !seenIssueKeys.contains($0.key) } }
+    var mentions: [Mention] { snapshot?.jira?.mentions ?? [] }
+    var newMentions: [Mention] { mentions.filter { (parseDate($0.created) ?? .distantPast) > mentionsSeenAt } }
+
+    var sourceError: String? {
+        if let fatal = snapshot?.fatal { return fatal }
+        if let lastError { return lastError }
+        var parts: [String] = []
+        if let jira = snapshot?.jira, !jira.ok { parts.append("Jira: \(jira.error ?? "failed")") }
+        if let gh = snapshot?.github, !gh.ok { parts.append("GitHub: \(gh.error ?? "failed")") }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
+    var mood: Mood {
+        if snapshot == nil { return lastError == nil ? .loading : .confused }
+        if !failingPRs.isEmpty { return .alarm }
+        if !newIssues.isEmpty || !newMentions.isEmpty { return .excited }
+        if sourceError != nil { return .confused }
+        return .happy
+    }
+
+    func markAllRead() {
+        seenIssueKeys = seenIssueKeys.union(openIssues.map(\.key))
+        mentionsSeenAt = Date()
+    }
+
+    /// The first successful load marks everything as seen except mentions from the last 24 hours.
+    func initializeIfNeeded() {
+        guard !initialized, snapshot?.jira?.ok == true else { return }
+        seenIssueKeys = Set(openIssues.map(\.key))
+        mentionsSeenAt = Date().addingTimeInterval(-86_400)
+        initialized = true
+    }
+}
+
+// MARK: - Pet view
+
+final class PetView: NSView {
+    var state: PetState
+    var onClick: (() -> Void)?
+    var onMoved: (() -> Void)?
+    private var phase: CGFloat = 0
+    private var blinkUntil: TimeInterval = 0
+    private var nextBlink: TimeInterval = Date().timeIntervalSince1970 + 3
+    private var dragStart: NSPoint?
+    private var windowStart: NSPoint?
+    private var dragged = false
+
+    init(frame: NSRect, state: PetState) {
+        self.state = state
+        super.init(frame: frame)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not supported") }
+
+    override var isFlipped: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    func tick() {
+        phase += 0.12
+        let now = Date().timeIntervalSince1970
+        if now > nextBlink {
+            blinkUntil = now + 0.14
+            nextBlink = now + Double.random(in: 2.5...5.5)
+        }
+        needsDisplay = true
+    }
+
+    // Drag to move, click to open the menu.
+    override func mouseDown(with event: NSEvent) {
+        dragStart = NSEvent.mouseLocation
+        windowStart = window?.frame.origin
+        dragged = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = dragStart, let origin = windowStart, let window else { return }
+        let now = NSEvent.mouseLocation
+        let dx = now.x - start.x, dy = now.y - start.y
+        if abs(dx) + abs(dy) > 3 { dragged = true }
+        window.setFrameOrigin(NSPoint(x: origin.x + dx, y: origin.y + dy))
+        onMoved?()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if dragged {
+            if let origin = window?.frame.origin {
+                UserDefaults.standard.set([origin.x, origin.y], forKey: "origin")
+            }
+        } else {
+            onClick?()
+        }
+        dragStart = nil
+    }
+
+    override func rightMouseDown(with event: NSEvent) { onClick?() }
+
+    private func color(_ hex: UInt32, _ alpha: CGFloat = 1) -> NSColor {
+        NSColor(srgbRed: CGFloat((hex >> 16) & 0xff) / 255, green: CGFloat((hex >> 8) & 0xff) / 255,
+                blue: CGFloat(hex & 0xff) / 255, alpha: alpha)
+    }
+
+    private func badge(_ text: String, fill: NSColor, at point: NSPoint, alignRight: Bool = false) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11, weight: .bold),
+            .foregroundColor: NSColor.white,
+        ]
+        let size = (text as NSString).size(withAttributes: attrs)
+        let w = max(20, size.width + 12), h: CGFloat = 18
+        let x = alignRight ? point.x - w : point.x
+        let rect = NSRect(x: x, y: point.y, width: w, height: h)
+        let path = NSBezierPath(roundedRect: rect, xRadius: h / 2, yRadius: h / 2)
+        fill.setFill()
+        path.fill()
+        NSColor.white.withAlphaComponent(0.9).setStroke()
+        path.lineWidth = 1.5
+        path.stroke()
+        (text as NSString).draw(at: NSPoint(x: x + (w - size.width) / 2, y: point.y + (h - size.height) / 2), withAttributes: attrs)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let mood = state.mood
+        let now = Date().timeIntervalSince1970
+        let bob = (mood == .alarm ? sin(phase * 2.2) * 1.5 : sin(phase) * 2.5)
+        let shake = mood == .alarm ? sin(phase * 7) * 1.2 : 0
+
+        let body: NSColor
+        switch mood {
+        case .happy: body = color(0x34C77B)
+        case .alarm: body = color(0xF2555A)
+        case .excited: body = color(0x4C8DF6)
+        case .confused, .loading: body = color(0x9AA3AE)
+        }
+
+        let cx = bounds.midX + shake
+        let baseY: CGFloat = 12 + bob
+        let bodyRect = NSRect(x: cx - 34, y: baseY, width: 68, height: 56)
+
+        // Ground shadow.
+        color(0x000000, 0.18).setFill()
+        NSBezierPath(ovalIn: NSRect(x: bounds.midX - 26, y: 4, width: 52, height: 9 - bob * 0.4)).fill()
+
+        // Ears.
+        body.setFill()
+        for side: CGFloat in [-1, 1] {
+            let ear = NSBezierPath()
+            let ex = cx + side * 20
+            ear.move(to: NSPoint(x: ex - 10, y: baseY + 44))
+            ear.line(to: NSPoint(x: ex + side * 4, y: baseY + 66))
+            ear.line(to: NSPoint(x: ex + 10, y: baseY + 44))
+            ear.close()
+            ear.fill()
+        }
+
+        // Body.
+        let bodyPath = NSBezierPath(roundedRect: bodyRect, xRadius: 30, yRadius: 26)
+        body.setFill()
+        bodyPath.fill()
+        color(0xFFFFFF, 0.18).setFill()
+        NSBezierPath(ovalIn: NSRect(x: cx - 22, y: baseY + 34, width: 22, height: 12)).fill()
+
+        // Waving arm when excited.
+        if mood == .excited {
+            let wave = sin(phase * 3) * 10
+            let arm = NSBezierPath()
+            arm.lineWidth = 7
+            arm.lineCapStyle = .round
+            arm.move(to: NSPoint(x: cx + 28, y: baseY + 26))
+            arm.line(to: NSPoint(x: cx + 44 + wave * 0.3, y: baseY + 46 + abs(wave) * 0.4))
+            body.setStroke()
+            arm.stroke()
+        }
+
+        // Eyes.
+        let eyeY = baseY + 30
+        let blinking = now < blinkUntil || mood == .loading
+        for side: CGFloat in [-1, 1] {
+            let ex = cx + side * 13
+            if blinking {
+                let lid = NSBezierPath()
+                lid.lineWidth = 2.5
+                lid.lineCapStyle = .round
+                lid.move(to: NSPoint(x: ex - 6, y: eyeY))
+                lid.line(to: NSPoint(x: ex + 6, y: eyeY))
+                color(0x1F2329).setStroke()
+                lid.stroke()
+            } else {
+                NSColor.white.setFill()
+                NSBezierPath(ovalIn: NSRect(x: ex - 7, y: eyeY - 7, width: 14, height: 15)).fill()
+                color(0x1F2329).setFill()
+                let look: CGFloat = mood == .alarm ? -1.5 : 1
+                NSBezierPath(ovalIn: NSRect(x: ex - 3.5 + look, y: eyeY - 4, width: 7.5, height: 8)).fill()
+                NSColor.white.setFill()
+                NSBezierPath(ovalIn: NSRect(x: ex - 1 + look, y: eyeY + 0.5, width: 2.5, height: 2.5)).fill()
+            }
+            if mood == .alarm {
+                let brow = NSBezierPath()
+                brow.lineWidth = 2.2
+                brow.lineCapStyle = .round
+                brow.move(to: NSPoint(x: ex - 7, y: eyeY + 11 - side * 2.5))
+                brow.line(to: NSPoint(x: ex + 7, y: eyeY + 11 + side * 2.5))
+                color(0x1F2329).setStroke()
+                brow.stroke()
+            }
+        }
+
+        // Cheeks.
+        color(0xFF8FA3, mood == .happy || mood == .excited ? 0.75 : 0.35).setFill()
+        NSBezierPath(ovalIn: NSRect(x: cx - 28, y: eyeY - 14, width: 10, height: 6)).fill()
+        NSBezierPath(ovalIn: NSRect(x: cx + 18, y: eyeY - 14, width: 10, height: 6)).fill()
+
+        // Mouth.
+        let mouth = NSBezierPath()
+        mouth.lineWidth = 2.4
+        mouth.lineCapStyle = .round
+        let my = eyeY - 13
+        switch mood {
+        case .happy:
+            mouth.appendArc(withCenter: NSPoint(x: cx, y: my + 5), radius: 6, startAngle: 200, endAngle: 340)
+        case .alarm:
+            mouth.appendArc(withCenter: NSPoint(x: cx, y: my - 4), radius: 6, startAngle: 30, endAngle: 150)
+        case .excited:
+            color(0x1F2329).setFill()
+            NSBezierPath(ovalIn: NSRect(x: cx - 4, y: my - 4, width: 8, height: 8)).fill()
+        case .confused, .loading:
+            mouth.move(to: NSPoint(x: cx - 5, y: my))
+            mouth.line(to: NSPoint(x: cx + 5, y: my + 1.5))
+        }
+        color(0x1F2329).setStroke()
+        mouth.stroke()
+
+        // Sweat drop / question mark.
+        if mood == .alarm {
+            let drop = NSBezierPath(ovalIn: NSRect(x: cx + 26, y: baseY + 40 - CGFloat(Int(phase * 3) % 6), width: 6, height: 9))
+            color(0x8EC5FF).setFill()
+            drop.fill()
+        }
+        if mood == .confused {
+            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 18, weight: .heavy), .foregroundColor: color(0x6B7280)]
+            ("?" as NSString).draw(at: NSPoint(x: cx + 26, y: baseY + 52), withAttributes: attrs)
+        }
+
+        // Badges.
+        let failing = state.failingPRs.count
+        let newIssues = state.newIssues.count
+        let newMentions = state.newMentions.count
+        let top = bounds.maxY - 20
+        if failing > 0 { badge("PR \(failing)", fill: color(0xE5484D), at: NSPoint(x: 2, y: top)) }
+        var rightX = bounds.maxX - 2
+        if newMentions > 0 {
+            badge("@\(newMentions)", fill: color(0x3B6EF6), at: NSPoint(x: rightX, y: top), alignRight: true)
+            rightX -= 34
+        }
+        if newIssues > 0 { badge("+\(newIssues)", fill: color(0xD4880F), at: NSPoint(x: rightX, y: top), alignRight: true) }
+    }
+}
+
+// MARK: - Speech bubble
+
+final class BubbleView: NSView {
+    var text = "" { didSet { needsDisplay = true } }
+    var tint = NSColor.systemBlue
+    var onClick: (() -> Void)?
+
+    override func mouseUp(with event: NSEvent) { onClick?() }
+
+    static let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+    static let padX: CGFloat = 12, padY: CGFloat = 8, tailHeight: CGFloat = 8
+
+    /// Full view size: text block + padding + border + tail.
+    static func size(for text: String) -> NSSize {
+        let rect = (text as NSString).boundingRect(with: NSSize(width: 220, height: 400), options: [.usesLineFragmentOrigin],
+                                                   attributes: [.font: font])
+        return NSSize(width: ceil(rect.width) + padX * 2 + 6, height: ceil(rect.height) + padY * 2 + tailHeight + 4)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let box = NSRect(x: 1, y: Self.tailHeight + 1, width: bounds.width - 2, height: bounds.height - Self.tailHeight - 2)
+        let path = NSBezierPath(roundedRect: box, xRadius: 10, yRadius: 10)
+        let tail = NSBezierPath()
+        tail.move(to: NSPoint(x: box.midX - 7, y: box.minY + 1))
+        tail.line(to: NSPoint(x: box.midX, y: box.minY - Self.tailHeight + 1))
+        tail.line(to: NSPoint(x: box.midX + 7, y: box.minY + 1))
+        tail.close()
+        NSColor.windowBackgroundColor.withAlphaComponent(0.97).setFill()
+        path.fill()
+        tail.fill()
+        tint.withAlphaComponent(0.85).setStroke()
+        path.lineWidth = 1.5
+        path.stroke()
+        let attrs: [NSAttributedString.Key: Any] = [.font: Self.font, .foregroundColor: NSColor.labelColor]
+        let textRect = box.insetBy(dx: Self.padX, dy: Self.padY)
+        (text as NSString).draw(with: textRect.insetBy(dx: -2, dy: 0), options: [.usesLineFragmentOrigin], attributes: attrs)
+    }
+}
+
+// MARK: - App
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let state = PetState()
+    var config: PetConfig?
+    var petWindow: NSPanel!
+    var petView: PetView!
+    var bubbleWindow: NSPanel!
+    var bubbleView: BubbleView!
+    var bubbleTimer: Timer?
+    var refreshTimer: Timer?
+    var lastBubbleKey = ""
+
+    static let configPath = (NSHomeDirectory() as NSString).appendingPathComponent(".config/workboard-pet/config.json")
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Only one pet at a time.
+        let me = Bundle.main.bundleIdentifier ?? ""
+        if !me.isEmpty, NSRunningApplication.runningApplications(withBundleIdentifier: me).count > 1 {
+            NSApp.terminate(nil)
+            return
+        }
+        loadConfig()
+        buildWindows()
+        Timer.scheduledTimer(withTimeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in self?.petView.tick() }
+        let minutes = max(1, config?.refreshMinutes ?? 5)
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: minutes * 60, repeats: true) { [weak self] _ in self?.refresh() }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.refresh() }
+        }
+        refresh()
+    }
+
+    func loadConfig() {
+        guard let data = FileManager.default.contents(atPath: Self.configPath) else {
+            state.lastError = "Missing \(Self.configPath)"
+            return
+        }
+        do {
+            config = try JSONDecoder().decode(PetConfig.self, from: data)
+        } catch {
+            state.lastError = "Invalid config: \(error.localizedDescription)"
+        }
+    }
+
+    func buildWindows() {
+        let size = NSSize(width: 112, height: 108)
+        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var origin = NSPoint(x: screen.maxX - size.width - 24, y: screen.minY + 24)
+        if let saved = UserDefaults.standard.array(forKey: "origin") as? [Double], saved.count == 2 {
+            let p = NSPoint(x: saved[0], y: saved[1])
+            if NSScreen.screens.contains(where: { $0.frame.insetBy(dx: -40, dy: -40).contains(p) }) { origin = p }
+        }
+        petWindow = makePanel(NSRect(origin: origin, size: size))
+        petView = PetView(frame: NSRect(origin: .zero, size: size), state: state)
+        petView.onClick = { [weak self] in self?.showMenu() }
+        petView.onMoved = { [weak self] in self?.positionBubble() }
+        petWindow.contentView = petView
+        petWindow.orderFrontRegardless()
+
+        bubbleWindow = makePanel(NSRect(x: 0, y: 0, width: 200, height: 60))
+        bubbleView = BubbleView(frame: bubbleWindow.contentView!.bounds)
+        bubbleView.autoresizingMask = [.width, .height]
+        bubbleView.onClick = { [weak self] in
+            self?.hideBubble()
+            self?.showMenu()
+        }
+        bubbleWindow.contentView = bubbleView
+    }
+
+    func makePanel(_ rect: NSRect) -> NSPanel {
+        let panel = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        return panel
+    }
+
+    // MARK: Refresh
+
+    func refresh() {
+        guard let config, !state.refreshing else {
+            petView?.needsDisplay = true
+            return
+        }
+        state.refreshing = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let result = Self.runCli(config)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.state.refreshing = false
+                self.state.lastRefresh = Date()
+                switch result {
+                case .success(let snapshot):
+                    self.state.snapshot = snapshot
+                    self.state.lastError = nil
+                    self.state.initializeIfNeeded()
+                    self.announce()
+                case .failure(let error):
+                    self.state.lastError = error.localizedDescription
+                }
+                self.petView.toolTip = self.summaryLine()
+                self.petView.needsDisplay = true
+            }
+        }
+    }
+
+    static func runCli(_ config: PetConfig) -> Result<Snapshot, Error> {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: config.node)
+        var args = [config.cli]
+        if let home = config.dshHome { args += ["--dsh-home", home] }
+        process.arguments = args
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
+        process.environment = env
+        let out = Pipe()
+        process.standardOutput = out
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return .failure(error)
+        }
+        let killer = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 90, execute: killer)
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        killer.cancel()
+        do {
+            return .success(try JSONDecoder().decode(Snapshot.self, from: data))
+        } catch {
+            let text = String(data: data.prefix(200), encoding: .utf8) ?? ""
+            return .failure(NSError(domain: "WorkboardPet", code: 1, userInfo: [NSLocalizedDescriptionKey: "Bad CLI output: \(text)"]))
+        }
+    }
+
+    // MARK: Bubble
+
+    /// Speak up once per new event: newly failing PRs first, then new mentions, then new assignments.
+    func announce() {
+        let failing = state.failingPRs
+        let known = state.knownFailing
+        let newlyFailing = failing.filter { !known.contains($0.id) }
+        state.knownFailing = Set(failing.map(\.id))
+        let label = state.snapshot?.github?.jenkinsLabel ?? "Jenkins"
+
+        if let pr = newlyFailing.first {
+            let failedBuild = pr.jenkins.first { $0.state == "failure" || $0.state == "error" }
+            let what = failedBuild.map { "\(label) \($0.name) failed" } ?? (pr.failures.first.map { "\($0.source) failed" } ?? "checks failed")
+            let reason = pr.failures.first.map { "\n\(clip($0.summary, 80))" } ?? ""
+            showBubble("\(what)\n\(repoShort(pr.repo))#\(pr.number)\(reason)", tint: .systemRed, key: "fail-\(pr.id)")
+        } else if let mention = state.newMentions.first {
+            showBubble("\(mention.author) mentioned you\n\(mention.issueKey): \(clip(mention.excerpt, 70))", tint: .systemBlue, key: "m-\(mention.id)")
+        } else if let issue = state.newIssues.first {
+            let from = issue.reporter.map { " from \($0)" } ?? ""
+            showBubble("New \(issue.bucket == "support" ? "support ticket" : "assignment")\(from)\n\(issue.key): \(clip(issue.summary, 70))",
+                       tint: .systemOrange, key: "i-\(issue.key)")
+        }
+    }
+
+    func showBubble(_ text: String, tint: NSColor, key: String) {
+        guard key != lastBubbleKey else { return }
+        lastBubbleKey = key
+        bubbleView.text = text
+        bubbleView.tint = tint
+        let size = BubbleView.size(for: text)
+        bubbleWindow.setContentSize(size)
+        positionBubble()
+        bubbleWindow.orderFrontRegardless()
+        bubbleTimer?.invalidate()
+        bubbleTimer = Timer.scheduledTimer(withTimeInterval: 12, repeats: false) { [weak self] _ in self?.hideBubble() }
+    }
+
+    func hideBubble() {
+        bubbleWindow.orderOut(nil)
+    }
+
+    func positionBubble() {
+        guard let bubbleWindow, bubbleWindow.isVisible || !bubbleView.text.isEmpty else { return }
+        let pet = petWindow.frame
+        var x = pet.midX - bubbleWindow.frame.width / 2
+        let screen = petWindow.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
+        x = min(max(x, screen.minX + 4), screen.maxX - bubbleWindow.frame.width - 4)
+        bubbleWindow.setFrameOrigin(NSPoint(x: x, y: pet.maxY - 6))
+    }
+
+    // MARK: Menu
+
+    func repoShort(_ repo: String) -> String { repo.split(separator: "/").last.map(String.init) ?? repo }
+
+    func summaryLine() -> String {
+        let updated = relative(state.lastRefresh)
+        if let error = state.sourceError, state.snapshot == nil { return "Workboard: \(error)" }
+        return "Workboard · \(state.failingPRs.count) failing PR(s) · \(state.newIssues.count) new issue(s) · \(state.newMentions.count) new mention(s) · updated \(updated)"
+    }
+
+    func showMenu() {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let header = NSMenuItem(title: state.refreshing ? "Workboard · refreshing…" : "Workboard · updated \(relative(state.lastRefresh))", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        if let error = state.sourceError {
+            for line in error.split(separator: "\n") { addInfo(menu, "⚠︎ \(clip(String(line), 90))") }
+        }
+
+        let label = state.snapshot?.github?.jenkinsLabel ?? "Jenkins"
+        menu.addItem(.separator())
+        addSection(menu, "Failing PRs (\(state.failingPRs.count))")
+        if state.failingPRs.isEmpty { addInfo(menu, "    All green") }
+        for pr in state.failingPRs {
+            let builds = pr.jenkins.filter { $0.state == "failure" || $0.state == "error" }.map { "\(label) \($0.name)" }
+            let ci = pr.ciState == "failure" ? ["CI"] : []
+            addLink(menu, "✗ \(repoShort(pr.repo))#\(pr.number)  \((ci + builds).joined(separator: ", "))", pr.url, tip: pr.title)
+            for failure in pr.failures.prefix(3) {
+                addLink(menu, "      \(failure.source): \(clip(failure.summary, 70))", failure.url ?? pr.url, tip: failure.summary)
+            }
+        }
+
+        let issues = state.openIssues
+        let seen = state.seenIssueKeys
+        menu.addItem(.separator())
+        addSection(menu, "Assigned to me (\(state.newIssues.count) new)")
+        if issues.isEmpty { addInfo(menu, "    Nothing open") }
+        for issue in issues.prefix(10) {
+            let mark = seen.contains(issue.key) ? "•" : "NEW"
+            let kind = issue.bucket == "support" ? "Support · " : ""
+            addLink(menu, "\(mark) \(issue.key)  \(clip(issue.summary, 60))  [\(kind)\(issue.status)]", issue.url, tip: issue.summary)
+        }
+
+        let since = state.mentionsSeenAt
+        menu.addItem(.separator())
+        addSection(menu, "Mentions (\(state.newMentions.count) new)")
+        if state.mentions.isEmpty { addInfo(menu, "    No recent mentions") }
+        for mention in state.mentions.prefix(6) {
+            let isNew = (parseDate(mention.created) ?? .distantPast) > since
+            addLink(menu, "\(isNew ? "NEW" : "•") \(mention.author) on \(mention.issueKey) · \(relative(parseDate(mention.created)))  \(clip(mention.excerpt, 55))",
+                    mention.commentUrl, tip: mention.excerpt)
+        }
+
+        menu.addItem(.separator())
+        addAction(menu, "Mark all as read", #selector(markRead))
+        addAction(menu, "Refresh now", #selector(refreshNow))
+        if config?.openAppPath != nil { addAction(menu, "Open DSH", #selector(openApp)) }
+        addAction(menu, "Quit Workboard Pet", #selector(quit))
+
+        hideBubble()
+        menu.popUp(positioning: nil, at: NSPoint(x: petView.bounds.midX, y: petView.bounds.maxY - 8), in: petView)
+    }
+
+    func addSection(_ menu: NSMenu, _ title: String) {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.attributedTitle = NSAttributedString(string: title, attributes: [.font: NSFont.boldSystemFont(ofSize: 12)])
+        item.isEnabled = false
+        menu.addItem(item)
+    }
+
+    func addInfo(_ menu: NSMenu, _ title: String) {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        menu.addItem(item)
+    }
+
+    func addLink(_ menu: NSMenu, _ title: String, _ url: String, tip: String? = nil) {
+        let item = NSMenuItem(title: title, action: #selector(openLink(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = url
+        item.toolTip = tip
+        menu.addItem(item)
+    }
+
+    func addAction(_ menu: NSMenu, _ title: String, _ selector: Selector) {
+        let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
+        item.target = self
+        menu.addItem(item)
+    }
+
+    @objc func openLink(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String, let url = URL(string: value) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc func markRead() {
+        state.markAllRead()
+        petView.toolTip = summaryLine()
+        petView.needsDisplay = true
+    }
+
+    @objc func refreshNow() { refresh() }
+
+    @objc func openApp() {
+        guard let path = config?.openAppPath else { return }
+        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    @objc func quit() { NSApp.terminate(nil) }
+}
+
+// MARK: - Preview (debugging aid): WorkboardPet --render-preview <file.png>
+
+func renderPreview(to path: String) {
+    func snapshot(_ json: String) -> Snapshot? { try? JSONDecoder().decode(Snapshot.self, from: Data(json.utf8)) }
+    let future = isoFormatter.string(from: Date().addingTimeInterval(3600))
+    let failing = #"{"jira":{"ok":true,"items":[],"mentions":[]},"github":{"ok":true,"jenkinsLabel":"CI","items":[{"id":"p1","repo":"org/app","number":12,"title":"t","url":"u","overall":"failure","ciState":"success","jenkins":[{"name":"pr-merge","state":"error","url":null}],"failures":[]}]}}"#
+    let excited = #"{"jira":{"ok":true,"items":[{"key":"PROJ-9","url":"u","summary":"s","status":"To Do","statusCategory":"new","bucket":"assigned","reporter":"Ann"}],"mentions":[{"id":"m1","issueKey":"PROJ-1","issueSummary":"s","commentUrl":"u","author":"Ann","created":"\#(future)","excerpt":"hi"}]},"github":{"ok":true,"items":[]}}"#
+    let happy = #"{"jira":{"ok":true,"items":[],"mentions":[]},"github":{"ok":true,"items":[]}}"#
+    let cases: [(String?, String?)] = [(happy, nil), (failing, nil), (excited, nil), (nil, "offline")]
+    let cell = NSSize(width: 112, height: 108)
+    let bubbleText = "CI pr-merge failed\napp#12\nThis commit cannot be built"
+    let bubbleSize = BubbleView.size(for: bubbleText)
+    let canvas = NSImage(size: NSSize(width: cell.width * 4 + 40 + bubbleSize.width, height: max(cell.height, bubbleSize.height) + 20))
+    canvas.lockFocus()
+    NSColor(white: 0.93, alpha: 1).setFill()
+    NSRect(origin: .zero, size: canvas.size).fill()
+    for (index, item) in cases.enumerated() {
+        let state = PetState()
+        state.snapshot = item.0.flatMap(snapshot)
+        state.lastError = item.1
+        let view = PetView(frame: NSRect(origin: .zero, size: cell), state: state)
+        view.tick()
+        if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+            view.cacheDisplay(in: view.bounds, to: rep)
+            rep.draw(in: NSRect(x: 10 + CGFloat(index) * cell.width, y: 10, width: cell.width, height: cell.height))
+        }
+    }
+    let bubble = BubbleView(frame: NSRect(origin: .zero, size: bubbleSize))
+    bubble.text = bubbleText
+    bubble.tint = .systemRed
+    if let rep = bubble.bitmapImageRepForCachingDisplay(in: bubble.bounds) {
+        bubble.cacheDisplay(in: bubble.bounds, to: rep)
+        rep.draw(in: NSRect(x: 30 + cell.width * 4, y: 10, width: bubble.bounds.width, height: bubble.bounds.height))
+    }
+    canvas.unlockFocus()
+    if let tiff = canvas.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+        try? png.write(to: URL(fileURLWithPath: path))
+    }
+}
+
+if let index = CommandLine.arguments.firstIndex(of: "--render-preview"), index + 1 < CommandLine.arguments.count {
+    _ = NSApplication.shared
+    renderPreview(to: CommandLine.arguments[index + 1])
+    exit(0)
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()

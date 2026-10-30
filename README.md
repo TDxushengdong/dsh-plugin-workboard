@@ -48,3 +48,27 @@ DSH Settings > Plugins > Install, then enter the absolute path of this directory
 Manual alternative: symlink this directory into the profile's `node_modules/@dsh-external/`, then add
 `"@dsh-external/dsh-plugin-workboard": "link:<this directory>"` to the profile's `dependencies` and the same name to
 `dsh.profile.bundles` in the profile `package.json`. Profiles with `patchReload: live` load it without a restart.
+
+## Desktop pet (macOS, optional)
+
+A small always-on-top pet that shows the same state without opening DSH, refreshing every 5 minutes on its own
+(it runs `lib/cli.js`, which reuses the plugin's settings and credentials, so DSH does not need to be running):
+
+| Pet | Meaning |
+|---|---|
+| green, smiling | all good |
+| red, frowning, badge `PR n` | n of my PRs are failing (CI, Jenkins or deployment) |
+| blue, waving, badges `+n` / `@n` | new issues assigned to me / new Jira mentions |
+| gray with `?` | the last refresh failed |
+
+A speech bubble announces each new event (a PR that just started failing, a new mention, a new assignment).
+Click the pet for the list (items open in the browser, plus "Mark all as read" and "Refresh now"); drag it anywhere.
+
+```bash
+pnpm run build                       # builds lib/cli.js
+pet/install.sh --dsh-home <DSH home>  # builds the app (needs Xcode command line tools), installs it to ~/Applications,
+                                      # writes ~/.config/workboard-pet/config.json and starts it at login
+pet/uninstall.sh                     # removes it again
+```
+
+`node lib/cli.js --dsh-home <dir>` can also be used on its own: it prints a JSON summary (no tokens) of the board.
