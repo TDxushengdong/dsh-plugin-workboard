@@ -2,8 +2,10 @@
  * @dsh-external/dsh-plugin-workboard — shared data model (used by host and client).
  *
  * The host periodically fetches:
- *   - Jira Cloud: issues matching a JQL query (default: my current sprint and in-progress work);
- *   - GitHub: my open pull requests via GraphQL, including CI check rollup, review and merge state.
+ *   - Jira Cloud: support tickets / bugs assigned to me, issues other people assigned to me,
+ *     and recent comments that @mention me;
+ *   - GitHub: my pull requests with labels, CI checks, Jenkins builds, deployments per environment
+ *     and the reason of each failure (annotations, job logs, Jenkins stage + console output).
  * The snapshot is persisted to $DSH_HOME/plugins/dsh-plugin-workboard/data.json (no credentials).
  * Settings, including tokens, live in settings.json (mode 0600). Tokens are never sent to the browser.
  */
@@ -14,25 +16,27 @@ export const DATA_API_PATH = '/api/dsh-plugin-workboard/data'
 export const SETTINGS_API_PATH = '/api/dsh-plugin-workboard/settings'
 export const REFRESH_API_PATH = '/api/dsh-plugin-workboard/refresh'
 
-/** My issues in open sprints or in progress, excluding work completed more than 7 days ago. */
-export const DEFAULT_JQL =
-  'assignee = currentUser() AND (sprint in openSprints() OR statusCategory = "In Progress") AND ' +
-  '(statusCategory != Done OR statusCategoryChangedDate >= -7d) ORDER BY updated DESC'
-export const DEFAULT_GITHUB_QUERY = 'is:pr is:open author:@me archived:false sort:updated-desc'
+/** Open and merged PRs are kept; closed-unmerged PRs are dropped by the host. */
+export const DEFAULT_GITHUB_QUERY = 'is:pr author:@me archived:false sort:updated-desc'
 
 /** Settings that may be exposed to the client (no tokens). */
 export interface WorkboardSettings {
   /** Jira Cloud site, e.g. https://your-domain.atlassian.net */
   jiraBaseUrl: string
   jiraEmail: string
-  jql: string
+  /** Comma-separated issue types treated as support tickets / bugs. */
+  supportIssueTypes: string
+  /** Comma-separated labels whose issues are ignored everywhere (e.g. automation noise). */
+  excludedLabels: string
+  /** Comma-separated project keys listed in their own collapsed group under "Assigned to me". */
+  separateProjects: string
+  /** How far back to look for comments that mention me (days, 1-60). */
+  mentionDays: number
   githubQuery: string
   /** Only show PRs updated within this many days (0 = no limit). */
   prActiveDays: number
-  /** Comma-separated Jira project keys rendered in their own swimlane (e.g. change-control projects). */
-  separateProjects: string
-  /** Comma-separated issue types hidden from the board (default: Epic). */
-  hiddenIssueTypes: string
+  /** Jenkins base URL. Credentials are only ever sent to this origin. */
+  jenkinsUrl: string
   autoRefresh: boolean
   /** Auto refresh interval in minutes (1-120). */
   refreshMinutes: number
@@ -56,16 +60,21 @@ export interface SettingsUpdate extends Partial<WorkboardSettings> {
 export const DEFAULT_SETTINGS: WorkboardSettings = {
   jiraBaseUrl: '',
   jiraEmail: '',
-  jql: DEFAULT_JQL,
+  supportIssueTypes: 'Bug',
+  excludedLabels: '',
+  separateProjects: '',
+  mentionDays: 14,
   githubQuery: DEFAULT_GITHUB_QUERY,
   prActiveDays: 7,
-  separateProjects: '',
-  hiddenIssueTypes: 'Epic',
+  jenkinsUrl: '',
   autoRefresh: true,
   refreshMinutes: 5,
 }
 
+/* ─────────────────────────── Jira ─────────────────────────── */
+
 export type StatusCategory = 'new' | 'indeterminate' | 'done'
+export type JiraBucket = 'support' | 'assigned'
 
 export interface JiraIssue {
   key: string
@@ -78,18 +87,65 @@ export interface JiraIssue {
   priority?: string
   priorityIcon?: string
   project: string
-  /** Name of the active sprint the issue belongs to, if any. */
-  sprint?: string
+  reporter?: string
   updated: string
+  bucket: JiraBucket
 }
+
+export interface JiraMention {
+  id: string
+  issueKey: string
+  issueSummary: string
+  issueStatus: string
+  commentUrl: string
+  author: string
+  authorAvatar?: string
+  created: string
+  excerpt: string
+}
+
+/* ─────────────────────────── GitHub ─────────────────────────── */
 
 export type CheckState = 'success' | 'failure' | 'pending' | 'neutral' | 'skipped' | 'error'
 export type CiState = 'success' | 'failure' | 'pending' | 'none'
+export type DeployState = 'success' | 'pending' | 'failure' | 'inactive'
 
 export interface CheckItem {
   name: string
   state: CheckState
   url?: string
+  description?: string
+}
+
+/** One Jenkins status (e.g. branch / pr-merge build). */
+export interface BuildStatus {
+  name: string
+  state: CheckState
+  url?: string
+  description?: string
+}
+
+/** Deployments grouped by base environment (qa, stg, prd...). */
+export interface DeployEnv {
+  name: string
+  state: DeployState
+  /** Concrete environments, e.g. qa(region-1). */
+  environments: string[]
+  updatedAt?: string
+  url?: string
+  description?: string
+}
+
+export interface FailureReason {
+  source: string
+  url?: string
+  summary: string
+  /** Most relevant error lines (already trimmed). */
+  lines: string[]
+  /** Failed pipeline stages (Jenkins). */
+  stages?: string[]
+  /** The reason could not be read because credentials are missing. */
+  needsAuth?: boolean
 }
 
 export interface PullRequest {
@@ -99,15 +155,23 @@ export interface PullRequest {
   url: string
   repo: string
   branch: string
+  state: 'OPEN' | 'MERGED' | 'CLOSED'
+  mergedAt?: string
   isDraft: boolean
   /** APPROVED / CHANGES_REQUESTED / REVIEW_REQUIRED / null */
   reviewDecision: string | null
   /** MERGEABLE / CONFLICTING / UNKNOWN */
   mergeable: string
-  /** CLEAN / BEHIND / BLOCKED / DIRTY / UNSTABLE / ... */
   mergeStateStatus?: string
+  labels: Array<{ name: string; color?: string }>
+  /** Overall state across every check, Jenkins status and deployment. */
+  overall: CiState
+  /** GitHub checks and non-Jenkins statuses, summarized. */
   ciState: CiState
   checks: CheckItem[]
+  jenkins: BuildStatus[]
+  deployments: DeployEnv[]
+  failures: FailureReason[]
   approvals: number
   comments: number
   additions: number
@@ -117,6 +181,8 @@ export interface PullRequest {
   /** Jira keys found in the title or branch name, e.g. PROJ-123. */
   jiraKeys: string[]
 }
+
+/* ─────────────────────────── Snapshot ─────────────────────────── */
 
 export interface SourceResult<T> {
   ok: boolean
@@ -128,19 +194,23 @@ export interface SourceResult<T> {
 }
 
 export interface WorkboardSnapshot {
-  version: 1
+  version: 2
   generatedAt: string
   jira: SourceResult<JiraIssue> & {
     configured: boolean
     /** Where the Jira credentials came from (settings, environment, login shell). */
     authSource?: string
     site?: string
-    /** Names of the active sprints found in the result. */
-    activeSprints?: string[]
-    /** Number of issues hidden by type or canceled status. */
-    hidden?: number
+    mentions: JiraMention[]
+    mentionError?: string
   }
-  github: SourceResult<PullRequest> & { login?: string; tokenSource?: string }
+  github: SourceResult<PullRequest> & {
+    login?: string
+    tokenSource?: string
+    /** Jenkins failure details: configured, missing credentials, or no Jenkins URL. */
+    jenkinsAuth?: 'configured' | 'missing-credentials' | 'missing-url'
+    jenkinsLabel?: string
+  }
 }
 
 export interface DataPayload {
@@ -149,14 +219,28 @@ export interface DataPayload {
   settings: PublicSettings
 }
 
+/* ─────────────────────────── Helpers ─────────────────────────── */
+
 function str(value: unknown, fallback: string): string {
   return typeof value === 'string' ? value.trim() : fallback
 }
 
-function normalizeList(value: unknown, fallback: string, upper: boolean): string {
+function normalizeList(value: unknown, fallback: string, upper = false): string {
   if (typeof value !== 'string') return fallback
   const items = value.split(',').map((v) => v.trim()).filter(Boolean)
   return [...new Set(upper ? items.map((v) => v.toUpperCase()) : items)].join(', ')
+}
+
+function int(value: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(value)
+  if (value === null || value === '' || value === undefined || !Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.round(n)))
+}
+
+function url(value: unknown): string {
+  let out = str(value, '').replace(/\/+$/, '')
+  if (out && !/^https?:\/\//i.test(out)) out = `https://${out}`
+  return out
 }
 
 /** Split a comma-separated settings list. */
@@ -166,25 +250,30 @@ export function splitList(value: string): string[] {
 
 export function normalizeSettings(raw: unknown): WorkboardSettings {
   const input = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
-  const minutes = Number(input.refreshMinutes)
-  const days = Number(input.prActiveDays)
-  let jiraBaseUrl = str(input.jiraBaseUrl, DEFAULT_SETTINGS.jiraBaseUrl).replace(/\/+$/, '')
-  if (jiraBaseUrl && !/^https?:\/\//i.test(jiraBaseUrl)) jiraBaseUrl = `https://${jiraBaseUrl}`
+  const d = DEFAULT_SETTINGS
   return {
-    jiraBaseUrl,
-    jiraEmail: str(input.jiraEmail, DEFAULT_SETTINGS.jiraEmail),
-    jql: str(input.jql, DEFAULT_SETTINGS.jql) || DEFAULT_SETTINGS.jql,
-    githubQuery: str(input.githubQuery, DEFAULT_SETTINGS.githubQuery) || DEFAULT_SETTINGS.githubQuery,
-    prActiveDays: Number.isFinite(days) && input.prActiveDays !== null && input.prActiveDays !== ''
-      ? Math.min(365, Math.max(0, Math.round(days)))
-      : DEFAULT_SETTINGS.prActiveDays,
-    separateProjects: normalizeList(input.separateProjects, DEFAULT_SETTINGS.separateProjects, true),
-    hiddenIssueTypes: normalizeList(input.hiddenIssueTypes, DEFAULT_SETTINGS.hiddenIssueTypes, false),
-    autoRefresh: typeof input.autoRefresh === 'boolean' ? input.autoRefresh : DEFAULT_SETTINGS.autoRefresh,
-    refreshMinutes: Number.isFinite(minutes)
-      ? Math.min(120, Math.max(1, Math.round(minutes)))
-      : DEFAULT_SETTINGS.refreshMinutes,
+    jiraBaseUrl: url(input.jiraBaseUrl),
+    jiraEmail: str(input.jiraEmail, d.jiraEmail),
+    supportIssueTypes: normalizeList(input.supportIssueTypes, d.supportIssueTypes) || d.supportIssueTypes,
+    excludedLabels: normalizeList(input.excludedLabels, d.excludedLabels),
+    separateProjects: normalizeList(input.separateProjects, d.separateProjects, true),
+    mentionDays: int(input.mentionDays, d.mentionDays, 1, 60),
+    githubQuery: str(input.githubQuery, d.githubQuery) || d.githubQuery,
+    prActiveDays: int(input.prActiveDays, d.prActiveDays, 0, 365),
+    jenkinsUrl: url(input.jenkinsUrl),
+    autoRefresh: typeof input.autoRefresh === 'boolean' ? input.autoRefresh : d.autoRefresh,
+    refreshMinutes: int(input.refreshMinutes, d.refreshMinutes, 1, 120),
   }
+}
+
+/**
+ * Build the effective GitHub search query: append `updated:>=YYYY-MM-DD` for the active window,
+ * unless the user query already constrains `updated:` itself.
+ */
+export function effectiveGithubQuery(query: string, activeDays: number, now = Date.now()): string {
+  if (activeDays <= 0 || /\bupdated:/i.test(query)) return query
+  const since = new Date(now - activeDays * 86_400_000).toISOString().slice(0, 10)
+  return `${query} updated:>=${since}`
 }
 
 const JIRA_KEY_RE = /\b([A-Z][A-Z0-9]{1,9}-\d{1,7})\b/g
@@ -197,16 +286,6 @@ export function extractJiraKeys(...texts: string[]): string[] {
     for (const match of text.toUpperCase().matchAll(JIRA_KEY_RE)) keys.add(match[1])
   }
   return [...keys]
-}
-
-/**
- * Build the effective GitHub search query: append `updated:>=YYYY-MM-DD` for the active window,
- * unless the user query already constrains `updated:` itself.
- */
-export function effectiveGithubQuery(query: string, activeDays: number, now = Date.now()): string {
-  if (activeDays <= 0 || /\bupdated:/i.test(query)) return query
-  const since = new Date(now - activeDays * 86_400_000).toISOString().slice(0, 10)
-  return `${query} updated:>=${since}`
 }
 
 export function relativeTime(iso: string | undefined, now = Date.now()): string {
