@@ -54,12 +54,16 @@ Manual alternative: symlink this directory into the profile's `node_modules/@dsh
 A small always-on-top pet that shows the same state without opening DSH, refreshing every 5 minutes on its own
 (it runs `lib/cli.js`, which reuses the plugin's settings and credentials, so DSH does not need to be running):
 
+The pet is the dark figure of an icon image, recolored per state (`pet/install.sh --icon <image>`; by default the
+DeepSeek Harness app icon when that app is installed; the image is read at runtime and not shipped in this repo).
+Without an icon a simple drawn cat is used.
+
 | Pet | Meaning |
 |---|---|
-| green, smiling | all good |
-| red, frowning, badge `PR n` | n of my PRs are failing (CI, Jenkins or deployment) and I have not marked them as read |
-| amber, calm, gray badge `PR n` | PRs are still failing but already marked as read; a new kind of failure turns it red again |
-| blue, waving, badges `+n` / `@n` | new issues assigned to me / new Jira mentions |
+| blue (green cat) | all good |
+| red, shaking, sweat drop, badge `PR n` | n of my PRs are failing (CI, Jenkins or deployment) and I have not marked them as read |
+| amber, `...`, gray badge `PR n` | PRs are still failing but already marked as read; a new kind of failure turns it red again |
+| bright blue, jumping, sparkle, badges `+n` / `@n` | new issues assigned to me / new Jira mentions |
 | gray with `?` | the last refresh failed |
 
 A speech bubble announces each new event (a PR that just started failing, a new mention, a new assignment).

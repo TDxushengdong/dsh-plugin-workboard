@@ -20,6 +20,8 @@ struct PetConfig: Decodable {
     let dshHome: String?
     let refreshMinutes: Double?
     let openAppPath: String?
+    /// Optional image (e.g. an app icon) whose dark silhouette becomes the pet; recolored per mood.
+    let iconPath: String?
 }
 
 struct Snapshot: Decodable {
@@ -203,6 +205,107 @@ final class PetState {
 
 // MARK: - Pet view
 
+// MARK: - Icon-based pet
+
+/// Turns an icon (dark figure on a light background) into a recolorable silhouette:
+/// light pixels connected to the border become transparent, enclosed light areas (eyes, belly) stay white,
+/// dark pixels take the mood color. Rendered images are cached per mood.
+final class SilhouetteArt {
+    private let width: Int
+    private let height: Int
+    /// Per pixel: -1 transparent, otherwise 0...1 lightness (0 = figure, 1 = enclosed white).
+    private let lightness: [Float]
+    private var cache: [String: NSImage] = [:]
+    let aspect: CGFloat
+
+    init?(path: String, size: Int = 256) {
+        guard let source = NSImage(contentsOfFile: path),
+              let cg = source.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let n = size
+        var pixels = [UInt8](repeating: 0, count: n * n * 4)
+        guard let ctx = CGContext(data: &pixels, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: n, height: n))
+
+        func lum(_ i: Int) -> Float {
+            let a = Float(pixels[i * 4 + 3])
+            if a < 10 { return 1 }
+            // Un-premultiply, then luminance in 0...1.
+            let r = Float(pixels[i * 4]) / a, g = Float(pixels[i * 4 + 1]) / a, b = Float(pixels[i * 4 + 2]) / a
+            return 0.299 * r + 0.587 * g + 0.114 * b
+        }
+        var lums = [Float](repeating: 1, count: n * n)
+        for i in 0..<(n * n) { lums[i] = lum(i) }
+
+        // Flood fill the background from the border through light pixels.
+        var background = [Bool](repeating: false, count: n * n)
+        var stack: [Int] = []
+        for x in 0..<n { stack.append(x); stack.append((n - 1) * n + x) }
+        for y in 0..<n { stack.append(y * n); stack.append(y * n + n - 1) }
+        while let i = stack.popLast() {
+            if background[i] || lums[i] < 0.72 { continue }
+            background[i] = true
+            let x = i % n, y = i / n
+            if x > 0 { stack.append(i - 1) }
+            if x < n - 1 { stack.append(i + 1) }
+            if y > 0 { stack.append(i - n) }
+            if y < n - 1 { stack.append(i + n) }
+        }
+
+        // Crop to the dark figure only (soft icon shadows and frame edges stay outside).
+        var minX = n, minY = n, maxX = -1, maxY = -1
+        for i in 0..<(n * n) where !background[i] && lums[i] < 0.5 {
+            let x = i % n, y = i / n
+            minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
+        }
+        guard maxX > minX, maxY > minY else { return nil }
+        width = maxX - minX + 1
+        height = maxY - minY + 1
+        aspect = CGFloat(width) / CGFloat(height)
+        var out = [Float](repeating: -1, count: width * height)
+        let dark: Float = 0.25, light: Float = 0.9
+        for y in 0..<height {
+            for x in 0..<width {
+                let i = (minY + y) * n + (minX + x)
+                if background[i] { continue }
+                // Light pixels touching the crop edge belong to the frame, not to the figure.
+                if lums[i] >= 0.5 && (x == 0 || y == 0 || x == width - 1 || y == height - 1) { continue }
+                out[y * width + x] = max(0, min(1, (lums[i] - dark) / (light - dark)))
+            }
+        }
+        lightness = out
+    }
+
+    func image(color: NSColor, key: String) -> NSImage {
+        if let cached = cache[key] { return cached }
+        let c = color.usingColorSpace(.sRGB) ?? color
+        let cr = Float(c.redComponent), cg = Float(c.greenComponent), cb = Float(c.blueComponent)
+        var data = [UInt8](repeating: 0, count: width * height * 4)
+        for i in 0..<(width * height) {
+            let t = lightness[i]
+            if t < 0 { continue }
+            data[i * 4] = UInt8(255 * (cr + (1 - cr) * t))
+            data[i * 4 + 1] = UInt8(255 * (cg + (1 - cg) * t))
+            data[i * 4 + 2] = UInt8(255 * (cb + (1 - cb) * t))
+            data[i * 4 + 3] = 255
+        }
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8,
+                                   samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                   bytesPerRow: width * 4, bitsPerPixel: 32)!
+        data.withUnsafeBytes { raw in
+            rep.bitmapData!.update(from: raw.bindMemory(to: UInt8.self).baseAddress!, count: data.count)
+        }
+        let image = NSImage(size: NSSize(width: width, height: height))
+        image.addRepresentation(rep)
+        cache[key] = image
+        return image
+    }
+}
+
+/// Set from the config when an icon is available; otherwise the drawn cat is used.
+var silhouette: SilhouetteArt?
+
 final class PetView: NSView {
     var state: PetState
     var onClick: (() -> Void)?
@@ -286,6 +389,52 @@ final class PetView: NSView {
         (text as NSString).draw(at: NSPoint(x: x + (w - size.width) / 2, y: point.y + (h - size.height) / 2), withAttributes: attrs)
     }
 
+    private func drawSilhouette(_ art: SilhouetteArt, mood: Mood, cx: CGFloat, baseY: CGFloat) {
+        let tint: NSColor
+        switch mood {
+        case .happy: tint = color(0x4D6BFE)      // calm blue
+        case .excited: tint = color(0x2F9BFF)    // bright blue, jumping
+        case .alarm: tint = color(0xE5484D)
+        case .watching: tint = color(0xE0962E)
+        case .confused, .loading: tint = color(0x8C96A5)
+        }
+        let image = art.image(color: tint, key: "\(mood)")
+        let maxW: CGFloat = 92, maxH: CGFloat = 70
+        var w = maxW, h = maxW / art.aspect
+        if h > maxH { h = maxH; w = maxH * art.aspect }
+        let jump = mood == .excited ? abs(sin(phase * 1.6)) * 7 : 0
+        let tilt = (mood == .alarm ? sin(phase * 7) * 3 : sin(phase * 0.8) * 4) * .pi / 180
+        NSGraphicsContext.saveGraphicsState()
+        let transform = NSAffineTransform()
+        transform.translateX(by: cx, yBy: baseY + h / 2 + jump)
+        transform.rotate(byRadians: tilt)
+        transform.concat()
+        image.draw(in: NSRect(x: -w / 2, y: -h / 2, width: w, height: h), from: .zero, operation: .sourceOver,
+                   fraction: mood == .loading ? 0.55 : 1)
+        NSGraphicsContext.restoreGraphicsState()
+
+        // Status marks sit above the middle of the figure, clear of the tail and the badges.
+        let headX = cx - 10, headY = baseY + h - 6 + jump
+        switch mood {
+        case .alarm:
+            let drop = NSBezierPath(ovalIn: NSRect(x: headX + 6, y: headY - CGFloat(Int(phase * 3) % 6), width: 7, height: 10))
+            color(0x8EC5FF).setFill()
+            drop.fill()
+        case .excited:
+            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 15, weight: .heavy), .foregroundColor: color(0xF5B700)]
+            let twinkle = sin(phase * 2) > 0 ? "✦" : "✧"
+            (twinkle as NSString).draw(at: NSPoint(x: cx - w / 2 - 4, y: baseY + h * 0.55 + jump), withAttributes: attrs)
+        case .confused:
+            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 18, weight: .heavy), .foregroundColor: color(0x6B7280)]
+            ("?" as NSString).draw(at: NSPoint(x: headX + 6, y: headY - 2), withAttributes: attrs)
+        case .watching:
+            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13, weight: .heavy), .foregroundColor: color(0xB7791F)]
+            ("…" as NSString).draw(at: NSPoint(x: headX + 6, y: headY), withAttributes: attrs)
+        default:
+            break
+        }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let mood = state.mood
         let now = Date().timeIntervalSince1970
@@ -309,6 +458,9 @@ final class PetView: NSView {
         color(0x000000, 0.18).setFill()
         NSBezierPath(ovalIn: NSRect(x: bounds.midX - 26, y: 4, width: 52, height: 9 - bob * 0.4)).fill()
 
+        if let art = silhouette {
+            drawSilhouette(art, mood: mood, cx: cx, baseY: baseY)
+        } else {
         // Ears.
         body.setFill()
         for side: CGFloat in [-1, 1] {
@@ -411,6 +563,7 @@ final class PetView: NSView {
             let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 18, weight: .heavy), .foregroundColor: color(0x6B7280)]
             ("?" as NSString).draw(at: NSPoint(x: cx + 26, y: baseY + 52), withAttributes: attrs)
         }
+        }
 
         // Badges.
         let failing = state.failingPRs.count
@@ -492,6 +645,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         loadConfig()
+        if let path = config?.iconPath { silhouette = SilhouetteArt(path: path) }
         buildWindows()
         Timer.scheduledTimer(withTimeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in self?.petView.tick() }
         let minutes = max(1, config?.refreshMinutes ?? 5)
@@ -780,6 +934,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 // MARK: - Preview (debugging aid): WorkboardPet --render-preview <file.png>
 
 func renderPreview(to path: String) {
+    if let data = FileManager.default.contents(atPath: AppDelegate.configPath),
+       let config = try? JSONDecoder().decode(PetConfig.self, from: data), let icon = config.iconPath {
+        silhouette = SilhouetteArt(path: icon)
+    }
     func snapshot(_ json: String) -> Snapshot? { try? JSONDecoder().decode(Snapshot.self, from: Data(json.utf8)) }
     let future = isoFormatter.string(from: Date().addingTimeInterval(3600))
     let failing = #"{"jira":{"ok":true,"items":[],"mentions":[]},"github":{"ok":true,"jenkinsLabel":"CI","items":[{"id":"p1","repo":"org/app","number":12,"title":"t","url":"u","overall":"failure","ciState":"success","jenkins":[{"name":"pr-merge","state":"error","url":null}],"failures":[]}]}}"#
