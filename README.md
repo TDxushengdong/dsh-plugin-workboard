@@ -4,7 +4,8 @@ A DSH plugin that puts **my Jira issues** and **my GitHub pull requests (CI / re
 
 ## Features
 
-- "Workboard" entry at the bottom of the DSH sidebar; the red badge shows how many of my PRs are failing
+- "Workboard" entry at the bottom of the DSH sidebar with two badges: red `PR n` = PRs with at least one failure (one per PR),
+  blue `@ n` = Jira mentions since the board was last opened (opening the board marks them read)
 - Full-screen board (press Esc to close)
   - **Jira** (left), three collapsible lists:
     - *Support tickets & bugs* assigned to me (issue types are configurable)

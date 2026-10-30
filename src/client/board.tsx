@@ -130,9 +130,15 @@ textarea.wb-input{resize:vertical;min-height:58px;font-family:ui-monospace,SFMon
 .wb-sidebar-action:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.05))}
 .wb-sidebar-action.rail{width:36px;height:36px;margin:8px 0 10px;justify-content:center;gap:0;padding:0;border-radius:50%}
 .wb-sidebar-action.active{color:var(--dsw-alias-brand-primary,#3b6ef6);background:color-mix(in srgb,var(--dsw-alias-brand-primary,#3b6ef6) 12%,transparent)}
-.wb-badge{min-width:16px;height:16px;padding:0 4px;box-sizing:border-box;border-radius:999px;background:var(--dsw-alias-state-error-primary,#e5484d);color:#fff;font-size:10px;font-weight:700;line-height:16px;text-align:center}
-.wb-sidebar-action:not(.rail) .wb-badge{margin-left:auto;margin-right:8px}
-.wb-sidebar-action.rail .wb-badge{position:absolute;top:-2px;right:-4px}
+.wb-badges{display:flex;align-items:center;gap:4px}
+.wb-sidebar-action:not(.rail) .wb-badges{margin-left:auto;margin-right:8px}
+.wb-sidebar-action.rail .wb-badges{position:absolute;top:-4px;right:-6px;flex-direction:column;gap:2px;align-items:flex-end}
+.wb-badge{min-width:16px;height:16px;padding:0 5px;box-sizing:border-box;border-radius:999px;color:#fff;font-size:10px;font-weight:700;line-height:16px;text-align:center;white-space:nowrap}
+.wb-badge.pr{background:var(--dsw-alias-state-error-primary,#e5484d)}
+.wb-badge.mention{background:var(--dsw-alias-brand-primary,#3b6ef6)}
+.wb-sidebar-action.rail .wb-badge{min-width:14px;height:14px;padding:0 4px;font-size:9px;line-height:14px}
+.wb-new{flex:none;font-size:10px;font-weight:700;line-height:16px;padding:0 6px;border-radius:999px;color:#fff;background:var(--dsw-alias-brand-primary,#3b6ef6)}
+.wb-count.new{background:var(--dsw-alias-brand-primary,#3b6ef6);color:#fff}
 @media (max-width:1100px){.wb-col.jira{flex-basis:44%;min-width:300px}.wb-pr-grid{grid-template-columns:1fr}.wb-search{width:150px}}
 `
 
@@ -263,13 +269,25 @@ function Section(props: { title: ReactNode; count: number; hot?: boolean; defaul
 
 export function SidebarAction(props: { store: WorkboardStore; wide?: boolean }): JSX.Element {
   const state = useStore(props.store)
+  // One per PR, however many checks failed in it.
   const failing = state.data?.snapshot?.github.items.filter((pr) => pr.overall === 'failure').length ?? 0
+  const unread = state.open ? 0 : (state.data?.snapshot?.jira.mentions ?? []).filter((m) => Date.parse(m.created) > state.mentionsSeenAt).length
   const className = ['wb-sidebar-action', props.wide ? '' : 'rail', state.open ? 'active' : ''].filter(Boolean).join(' ')
+  const tips = [
+    failing > 0 ? `${failing} PR(s) failing` : '',
+    unread > 0 ? `${unread} new Jira mention(s)` : '',
+  ].filter(Boolean)
   return (
-    <button type="button" className={className} onClick={() => props.store.toggle()} title="Workboard (Jira + GitHub PRs)" aria-label="Workboard">
+    <button type="button" className={className} onClick={() => props.store.toggle()}
+      title={`Workboard${tips.length ? `\n${tips.join('\n')}` : ' (Jira + GitHub PRs)'}`} aria-label="Workboard">
       <IconBoard size={props.wide ? 16 : 18} />
       {props.wide ? <span>Workboard</span> : null}
-      {failing > 0 ? <span className="wb-badge" title={`${failing} PR(s) failing`}>{failing}</span> : null}
+      {failing > 0 || unread > 0 ? (
+        <span className="wb-badges">
+          {failing > 0 ? <span className="wb-badge pr" title={`${failing} PR(s) failing`}>{props.wide ? `PR ${failing}` : failing}</span> : null}
+          {unread > 0 ? <span className="wb-badge mention" title={`${unread} new Jira mention(s)`}>{props.wide ? `@ ${unread}` : unread}</span> : null}
+        </span>
+      ) : null}
     </button>
   )
 }
@@ -320,6 +338,7 @@ function Board(props: { store: WorkboardStore }): JSX.Element {
     return matches(filter, issue.key, issue.summary, issue.status, issue.project, issue.reporter, ...linked.map((pr) => pr.title))
   })
   const mentions = (jira?.mentions ?? []).filter((m) => matches(filter, m.issueKey, m.issueSummary, m.author, m.excerpt))
+  const newMentions = mentions.filter((m) => Date.parse(m.created) > state.previousSeenAt).length
   const prs = (github?.items ?? []).filter((pr) => {
     if (onlyAttention && !needsAttention(pr)) return false
     return matches(filter, pr.title, pr.repo, pr.branch, String(pr.number), ...pr.jiraKeys, ...pr.labels.map((l) => l.name))
@@ -385,9 +404,11 @@ function Board(props: { store: WorkboardStore }): JSX.Element {
                 ))}
                 {assigned.length === 0 ? <div className="wb-empty">Nothing new</div> : null}
               </Section>
-              <Section title="Mentions" count={mentions.length}>
+              <Section title={<>Mentions{newMentions > 0 ? <span className="wb-new">{newMentions} new</span> : null}</>} count={mentions.length}>
                 {jira?.mentionError ? <div className="wb-banner err">Mentions unavailable: {jira.mentionError}</div> : null}
-                {mentions.map((mention) => <MentionRow key={mention.id} mention={mention} now={now} />)}
+                {mentions.map((mention) => (
+                  <MentionRow key={mention.id} mention={mention} now={now} isNew={Date.parse(mention.created) > state.previousSeenAt} />
+                ))}
                 {mentions.length === 0 && !jira?.mentionError ? <div className="wb-empty">No recent mentions</div> : null}
               </Section>
             </div>
@@ -395,6 +416,7 @@ function Board(props: { store: WorkboardStore }): JSX.Element {
           <section className="wb-col prs">
             <div className="wb-col-title">
               <IconPr />My pull requests
+              {failing > 0 ? <span className="wb-badge pr" title="PRs with at least one failing check, build or deployment (one per PR)">{failing} failing</span> : null}
               {settings ? <span className="wb-pill" title="Only PRs updated inside the time window (settings)">last {settings.windowDays}d</span> : null}
               <span className="wb-count">{prs.length}</span>
             </div>
@@ -488,7 +510,7 @@ function IssueRow(props: { issue: JiraIssue; prs: PullRequest[]; highlight: bool
   )
 }
 
-function MentionRow(props: { mention: JiraMention; now: number }): JSX.Element {
+function MentionRow(props: { mention: JiraMention; now: number; isNew?: boolean }): JSX.Element {
   const { mention } = props
   return (
     <article className="wb-card compact">
@@ -497,6 +519,7 @@ function MentionRow(props: { mention: JiraMention; now: number }): JSX.Element {
         <b style={{ fontSize: 12, whiteSpace: 'nowrap' }}>{mention.author}</b>
         <span className="wb-meta">in</span>
         <a className="wb-key" href={mention.commentUrl} target="_blank" rel="noreferrer">{mention.issueKey}</a>
+        {props.isNew ? <span className="wb-new">New</span> : null}
         <span className="wb-spacer" />
         <span className="wb-meta">{relativeTime(mention.created, props.now)}</span>
       </div>

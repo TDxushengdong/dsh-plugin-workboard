@@ -1,7 +1,8 @@
 /**
  * Client store: board visibility, data and settings persistence.
  * Data always comes from the host's same-origin API: the snapshot is polled every 30s while the board
- * is open and every 3 minutes while closed (to keep the sidebar failure badge current).
+ * is open and every 3 minutes while closed (to keep the sidebar badges current).
+ * It also remembers when the board was last opened, so mentions newer than that count as unread.
  */
 import {
   DATA_API_PATH,
@@ -20,6 +21,29 @@ export interface StoreState {
   saving: boolean
   data: DataPayload | null
   error?: string
+  /** Mentions created after this time (ms) are unread; updated when the board is opened or closed. */
+  mentionsSeenAt: number
+  /** The seen time before the current opening, used to mark "New" mentions while the board is open. */
+  previousSeenAt: number
+}
+
+const SEEN_KEY = 'dsh-plugin-workboard:mentions-seen-at'
+
+function readSeenAt(): number {
+  try {
+    const value = Number(window.localStorage.getItem(SEEN_KEY))
+    return Number.isFinite(value) && value > 0 ? value : 0
+  } catch {
+    return 0
+  }
+}
+
+function writeSeenAt(value: number): void {
+  try {
+    window.localStorage.setItem(SEEN_KEY, String(value))
+  } catch {
+    /* storage unavailable: unread state is only kept in memory */
+  }
 }
 
 const OPEN_POLL_MS = 30_000
@@ -28,7 +52,13 @@ const IDLE_POLL_MS = 180_000
 const STALE_ON_OPEN_MS = 90_000
 
 export class WorkboardStore {
-  private state: StoreState = { open: false, settingsOpen: false, loading: false, refreshing: false, saving: false, data: null }
+  private state: StoreState = (() => {
+    const seen = readSeenAt()
+    return {
+      open: false, settingsOpen: false, loading: false, refreshing: false, saving: false, data: null,
+      mentionsSeenAt: seen, previousSeenAt: seen,
+    }
+  })()
   private listeners = new Set<() => void>()
   private timer: number | undefined
 
@@ -59,7 +89,16 @@ export class WorkboardStore {
     }, this.state.open ? OPEN_POLL_MS : IDLE_POLL_MS)
   }
 
+  /** Mark every mention up to now as read. */
+  private markMentionsSeen(previous = this.state.previousSeenAt): void {
+    const now = Date.now()
+    writeSeenAt(now)
+    this.set({ mentionsSeenAt: now, previousSeenAt: previous })
+  }
+
   open(): void {
+    // Keep the old seen time for "New" markers while the board is open.
+    this.markMentionsSeen(this.state.mentionsSeenAt)
     this.set({ open: true })
     this.schedule()
     void this.load().then(() => {
@@ -70,6 +109,7 @@ export class WorkboardStore {
   }
 
   close(): void {
+    this.markMentionsSeen()
     this.set({ open: false, settingsOpen: false })
     this.schedule()
   }
