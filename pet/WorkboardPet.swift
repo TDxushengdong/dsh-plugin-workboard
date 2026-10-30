@@ -142,6 +142,15 @@ final class PetState {
         get { Set(defaults.stringArray(forKey: "knownFailing") ?? []) }
         set { defaults.set(Array(newValue), forKey: "knownFailing") }
     }
+    /// Jenkins build runs already seen passing (prId|build|url); a new key means a new run passed.
+    var knownPassed: Set<String> {
+        get { Set(defaults.stringArray(forKey: "knownPassed") ?? []) }
+        set { defaults.set(Array(newValue), forKey: "knownPassed") }
+    }
+    var passedInitialized: Bool {
+        get { defaults.bool(forKey: "passedInitialized") }
+        set { defaults.set(newValue, forKey: "passedInitialized") }
+    }
     /// Failure signatures acknowledged with "Mark all as read".
     var acknowledgedFailing: Set<String> {
         get { Set(defaults.stringArray(forKey: "acknowledgedFailing") ?? []) }
@@ -877,11 +886,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.acknowledgedFailing = state.acknowledgedFailing.intersection(state.knownFailing)
         let label = state.snapshot?.github?.jenkinsLabel ?? "Jenkins"
 
+        // Jenkins builds that passed since the last refresh (the first run only records them).
+        let passedPairs = (state.snapshot?.github?.items ?? []).flatMap { pr in
+            pr.jenkins.filter { $0.state == "success" }.map { (pr: pr, build: $0, key: "\(pr.id)|\($0.name)|\($0.url ?? "")") }
+        }
+        let knownPassed = state.knownPassed
+        let freshPassed = state.passedInitialized ? passedPairs.filter { !knownPassed.contains($0.key) } : []
+        if state.snapshot?.github?.ok == true {
+            state.knownPassed = Set(passedPairs.map(\.key))
+            state.passedInitialized = true
+        }
+
         if let pr = newlyFailing.first {
             let failedBuild = pr.jenkins.first { $0.state == "failure" || $0.state == "error" }
             let what = failedBuild.map { "\(label) \($0.name) failed" } ?? (pr.failures.first.map { "\($0.source) failed" } ?? "checks failed")
             let reason = pr.failures.first.map { "\n\(clip($0.summary, 80))" } ?? ""
             showBubble("\(what)\n\(repoShort(pr.repo))#\(pr.number)\(reason)", tint: .systemRed, key: "fail-\(pr.id)")
+        } else if let first = freshPassed.first {
+            let builds = freshPassed.filter { $0.pr.id == first.pr.id }.map(\.build.name).joined(separator: ", ")
+            let green = first.pr.overall == "success" ? "\nAll checks green" : ""
+            showBubble("\(label) \(builds) passed ✓\n\(repoShort(first.pr.repo))#\(first.pr.number) \(clip(first.pr.title, 60))\(green)",
+                       tint: .systemGreen, key: "pass-\(first.key)")
         } else if let mention = state.newMentions.first {
             showBubble("\(mention.author) mentioned you\n\(mention.issueKey): \(clip(mention.excerpt, 70))", tint: .systemBlue, key: "m-\(mention.id)")
         } else if let issue = state.newIssues.first {
@@ -949,6 +974,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             addLink(menu, "✗ \(repoShort(pr.repo))#\(pr.number)  \((ci + builds).joined(separator: ", "))\(seenMark)", pr.url, tip: pr.title)
             for failure in pr.failures.prefix(3) {
                 addLink(menu, "      \(failure.source): \(clip(failure.summary, 70))", failure.url ?? pr.url, tip: failure.summary)
+            }
+        }
+
+        let others = (state.snapshot?.github?.items ?? []).filter { $0.overall != "failure" }
+        if !others.isEmpty {
+            menu.addItem(.separator())
+            addSection(menu, "My PRs (\(others.count))")
+            for pr in others.prefix(10) {
+                func mark(_ s: String) -> String { s == "success" ? "✓" : (s == "failure" || s == "error") ? "✗" : s == "pending" ? "⏳" : "–" }
+                let builds = pr.jenkins.map { "\($0.name) \(mark($0.state))" }.joined(separator: " · ")
+                let lead = pr.overall == "success" ? "✓" : pr.overall == "pending" ? "⏳" : "•"
+                let detail = [pr.ciState != "none" ? "CI \(mark(pr.ciState))" : "", builds.isEmpty ? "" : "\(label) \(builds)"]
+                    .filter { !$0.isEmpty }.joined(separator: "  ")
+                addLink(menu, "\(lead) \(repoShort(pr.repo))#\(pr.number)  \(detail)", pr.url, tip: pr.title)
             }
         }
 

@@ -53,6 +53,8 @@ export interface WorkboardSettings {
   imNotifyFailures: boolean
   imNotifyAssignments: boolean
   imNotifyMentions: boolean
+  /** Also announce Jenkins builds (e.g. KCI) that passed. */
+  imNotifyBuildSuccess: boolean
 }
 
 /** Settings as seen by the client: only reports whether tokens are configured. */
@@ -88,6 +90,7 @@ export const DEFAULT_SETTINGS: WorkboardSettings = {
   imNotifyFailures: true,
   imNotifyAssignments: true,
   imNotifyMentions: true,
+  imNotifyBuildSuccess: true,
 }
 
 /* ─────────────────────────── Jira ─────────────────────────── */
@@ -301,6 +304,7 @@ export function normalizeSettings(raw: unknown): WorkboardSettings {
     imNotifyFailures: bool(input.imNotifyFailures, d.imNotifyFailures),
     imNotifyAssignments: bool(input.imNotifyAssignments, d.imNotifyAssignments),
     imNotifyMentions: bool(input.imNotifyMentions, d.imNotifyMentions),
+    imNotifyBuildSuccess: bool(input.imNotifyBuildSuccess, d.imNotifyBuildSuccess),
   }
 }
 

@@ -710,7 +710,7 @@ function PrCard(props: {
 type Draft = Pick<PublicSettings,
   'jiraBaseUrl' | 'jiraEmail' | 'supportIssueTypes' | 'excludedLabels' | 'excludedProjects' | 'windowDays' |
   'githubQuery' | 'includeMerged' | 'jenkinsUrl' | 'autoRefresh' | 'refreshMinutes' |
-  'imEnabled' | 'imBotId' | 'imTargetId' | 'imNotifyFailures' | 'imNotifyAssignments' | 'imNotifyMentions'>
+  'imEnabled' | 'imBotId' | 'imTargetId' | 'imNotifyFailures' | 'imNotifyAssignments' | 'imNotifyMentions' | 'imNotifyBuildSuccess'>
 
 function draftFrom(settings: PublicSettings | undefined): Draft {
   return {
@@ -731,6 +731,7 @@ function draftFrom(settings: PublicSettings | undefined): Draft {
     imNotifyFailures: settings?.imNotifyFailures ?? true,
     imNotifyAssignments: settings?.imNotifyAssignments ?? true,
     imNotifyMentions: settings?.imNotifyMentions ?? true,
+    imNotifyBuildSuccess: settings?.imNotifyBuildSuccess ?? true,
   }
 }
 
@@ -806,6 +807,7 @@ function ImSettings(props: {
       <div className="wb-field">
         <label>Notify me about</label>
         <label className="wb-check-label"><input type="checkbox" checked={draft.imNotifyFailures} onChange={(e) => set('imNotifyFailures', e.target.checked)} />A PR starts failing (CI, Jenkins or deployment), with the reason</label>
+        <label className="wb-check-label"><input type="checkbox" checked={draft.imNotifyBuildSuccess} onChange={(e) => set('imNotifyBuildSuccess', e.target.checked)} />A Jenkins build of my PR passes (e.g. KCI branch / pr-merge)</label>
         <label className="wb-check-label"><input type="checkbox" checked={draft.imNotifyAssignments} onChange={(e) => set('imNotifyAssignments', e.target.checked)} />A Jira issue is newly assigned to me</label>
         <label className="wb-check-label"><input type="checkbox" checked={draft.imNotifyMentions} onChange={(e) => set('imNotifyMentions', e.target.checked)} />Someone mentions me in a Jira comment</label>
         <small>Each event is sent once; events from one refresh are combined into a single message. Works while DSH is running.</small>

@@ -35,7 +35,8 @@ settings section just says that DSH-IM is not loaded.
 2. In Workboard settings > IM notifications, enable it, pick the bot and the target, choose the events and press
    "Send test message".
 
-Events: a PR that starts failing (with the failing checks and reason), a Jira issue newly assigned to me, a new comment
+Events: a PR that starts failing (with the failing checks and reason), a Jenkins build of my PR that passes (e.g. KCI
+branch / pr-merge; every new run that passes is announced once), a Jira issue newly assigned to me, a new comment
 that mentions me. Each event is sent once (the announced state is kept in `notify-state.json`, so restarts do not repeat
 messages and the first run only records the current state); events from one refresh are combined into one Markdown
 message. A changed failure on the same PR, or a PR failing again after being fixed, is a new event. When notifications
@@ -103,7 +104,8 @@ and are not part of this repository.
 | bright blue, jumping, sparkle, badges `+n` / `@n` | new issues assigned to me / new Jira mentions |
 | gray with `?` | the last refresh failed |
 
-A speech bubble announces each new event (a PR that just started failing, a new mention, a new assignment).
+A speech bubble announces each new event (a PR that just started failing, a Jenkins build that passed, a new mention,
+a new assignment). The menu also lists my other PRs with their CI and Jenkins status.
 Click the pet for the list (items open in the browser, plus "Mark all as read" and "Refresh now"); drag it anywhere.
 "Mark all as read" clears new assignments and mentions and acknowledges the current PR failures.
 
