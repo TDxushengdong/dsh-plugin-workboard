@@ -87,6 +87,7 @@ textarea.wb-input{resize:vertical;min-height:58px;font-family:ui-monospace,SFMon
 .wb-input:focus{border-color:var(--dsw-alias-brand-primary,#3b6ef6)}
 .wb-inline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .wb-check-label{display:flex;align-items:center;gap:7px;font-size:12px;cursor:pointer}
+.wb-muted-note{font-size:11.5px;line-height:1.55;color:var(--wb-muted)}
 .wb-err-text{color:var(--wb-fail);font-size:12px}
 .wb-spin{animation:wb-rot .8s linear infinite}
 @keyframes wb-rot{to{transform:rotate(360deg)}}
@@ -364,10 +365,10 @@ function JiraBanner(props: {
   settings: PublicSettings | undefined
 }): JSX.Element | null {
   const { jira, settings, store } = props
-  if (settings && (!settings.hasJiraToken || !settings.jiraEmail || !settings.jiraBaseUrl)) {
+  if (jira ? jira.configured === false : settings && (!settings.hasJiraToken || !settings.jiraEmail || !settings.jiraBaseUrl)) {
     return (
       <div className="wb-banner hint">
-        <span>Jira site, email and API token are not configured yet.</span>
+        <span>Jira is not configured. Set it in settings or export the ATLASSIAN_* variables in your shell.</span>
         <button type="button" className="wb-btn" onClick={() => store.toggleSettings(true)}>Configure</button>
       </div>
     )
@@ -530,11 +531,17 @@ export function SettingsForm(props: { store: WorkboardStore }): JSX.Element {
   }
 
   const github = state.data?.snapshot?.github
+  const jiraSnap = state.data?.snapshot?.jira
   const set = <K extends keyof typeof draft>(key: K, value: (typeof draft)[K]): void => setDraft((d) => ({ ...d, [key]: value }))
 
   return (
     <div className="wb-form wb-root-vars">
       <h4><IconJira />Jira</h4>
+      <small className="wb-muted-note">
+        Empty fields fall back to <code>ATLASSIAN_SITE_NAME</code> / <code>ATLASSIAN_USER_EMAIL</code> / <code>ATLASSIAN_API_TOKEN</code>
+        (or <code>JIRA_URL</code> / <code>JIRA_USERNAME</code> / <code>JIRA_API_TOKEN</code>), read from the app environment or your login shell.
+        {jiraSnap?.authSource ? <> Current source: <b>{jiraSnap.authSource}</b>{jiraSnap.site ? <> ({jiraSnap.site})</> : null}.</> : null}
+      </small>
       <div className="wb-field">
         <label>Site URL</label>
         <input className="wb-input" value={draft.jiraBaseUrl} onChange={(e) => set('jiraBaseUrl', e.target.value)} placeholder="https://your-domain.atlassian.net" />
@@ -558,7 +565,7 @@ export function SettingsForm(props: { store: WorkboardStore }): JSX.Element {
       <div className="wb-field">
         <label>JQL</label>
         <textarea className="wb-input" value={draft.jql} onChange={(e) => set('jql', e.target.value)} />
-        <small>Default: unresolved issues assigned to me. <a href="#" onClick={(e) => { e.preventDefault(); set('jql', DEFAULT_JQL) }}>Reset to default</a></small>
+        <small>Default: my open issues plus those completed in the last 7 days. <a href="#" onClick={(e) => { e.preventDefault(); set('jql', DEFAULT_JQL) }}>Reset to default</a></small>
       </div>
 
       <h4 style={{ marginTop: 10 }}><IconPr />GitHub</h4>

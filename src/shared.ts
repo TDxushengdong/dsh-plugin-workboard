@@ -2,7 +2,7 @@
  * @dsh-external/dsh-plugin-workboard — shared data model (used by host and client).
  *
  * The host periodically fetches:
- *   - Jira Cloud: issues matching a JQL query (default: assigned to me and unresolved);
+ *   - Jira Cloud: issues matching a JQL query (default: my open issues plus those completed in the last 7 days);
  *   - GitHub: my open pull requests via GraphQL, including CI check rollup, review and merge state.
  * The snapshot is persisted to $DSH_HOME/plugins/dsh-plugin-workboard/data.json (no credentials).
  * Settings, including tokens, live in settings.json (mode 0600). Tokens are never sent to the browser.
@@ -14,7 +14,9 @@ export const DATA_API_PATH = '/api/dsh-plugin-workboard/data'
 export const SETTINGS_API_PATH = '/api/dsh-plugin-workboard/settings'
 export const REFRESH_API_PATH = '/api/dsh-plugin-workboard/refresh'
 
-export const DEFAULT_JQL = 'assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC'
+/** My open issues plus the ones completed in the last 7 days. */
+export const DEFAULT_JQL =
+  'assignee = currentUser() AND (statusCategory != Done OR statusCategoryChangedDate >= -7d) ORDER BY updated DESC'
 export const DEFAULT_GITHUB_QUERY = 'is:pr is:open author:@me archived:false sort:updated-desc'
 
 /** Settings that may be exposed to the client (no tokens). */
@@ -120,7 +122,12 @@ export interface SourceResult<T> {
 export interface WorkboardSnapshot {
   version: 1
   generatedAt: string
-  jira: SourceResult<JiraIssue> & { configured: boolean }
+  jira: SourceResult<JiraIssue> & {
+    configured: boolean
+    /** Where the Jira credentials came from (settings, environment, login shell). */
+    authSource?: string
+    site?: string
+  }
   github: SourceResult<PullRequest> & { login?: string; tokenSource?: string }
 }
 

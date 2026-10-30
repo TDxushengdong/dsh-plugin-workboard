@@ -12,7 +12,7 @@ A DSH plugin that puts **my Jira issues** and **my GitHub pull requests (CI / re
   - Jira keys found in PR titles or branch names (e.g. `PROJ-123`) link PRs to issues: issue cards list their PRs with CI status, and clicking a key on a PR scrolls to the issue
   - Text filter and a "Needs attention" toggle (CI failures, requested changes, conflicts)
 - Settings (gear icon on the board, or Settings > Workboard)
-  - Jira: site URL (e.g. `https://your-domain.atlassian.net`), email, API token, JQL
+  - Jira: site URL (e.g. `https://your-domain.atlassian.net`), email, API token, JQL (default: my open issues plus those completed in the last 7 days)
   - GitHub: PR search query (default `is:pr is:open author:@me archived:false`), active window (default: PRs updated in the last 7 days, 0 = no limit), optional personal access token
   - Auto refresh interval (default 5 minutes)
 
@@ -20,7 +20,7 @@ A DSH plugin that puts **my Jira issues** and **my GitHub pull requests (CI / re
 
 | Source | Method |
 |---|---|
-| Jira | Basic auth (email + [API token](https://id.atlassian.com/manage-profile/security/api-tokens)). `/rest/api/3/myself` is called first, because Jira answers bad credentials as an anonymous user with an empty result instead of an error. |
+| Jira | Basic auth (email + [API token](https://id.atlassian.com/manage-profile/security/api-tokens)). Each empty settings field falls back to `ATLASSIAN_SITE_NAME` / `ATLASSIAN_USER_EMAIL` / `ATLASSIAN_API_TOKEN` (or `JIRA_URL` / `JIRA_USERNAME` / `JIRA_API_TOKEN`) from the app environment, then from an interactive login shell (apps launched from the Dock do not inherit shell rc exports). `/rest/api/3/myself` is called first, because Jira answers bad credentials as an anonymous user with an empty result instead of an error. |
 | GitHub | Settings token, then `GITHUB_TOKEN` / `GH_TOKEN`, then `gh auth token` (default, no setup needed). |
 
 Tokens are stored only in `$DSH_HOME/plugins/dsh-plugin-workboard/settings.json` (mode 600) and are never returned by the HTTP API.

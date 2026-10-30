@@ -103,9 +103,9 @@ interface JiraSearchResponse {
 
 const JIRA_FIELDS = ['summary', 'status', 'issuetype', 'priority', 'project', 'updated', 'customfield_10020']
 
-async function fetchJira(settings: StoredSettings): Promise<{ items: JiraIssue[]; total?: number }> {
-  const base = settings.jiraBaseUrl
-  const auth = Buffer.from(`${settings.jiraEmail}:${settings.jiraToken}`).toString('base64')
+async function fetchJira(creds: JiraCreds, jql: string): Promise<{ items: JiraIssue[]; total?: number }> {
+  const base = creds.baseUrl
+  const auth = Buffer.from(`${creds.email}:${creds.token}`).toString('base64')
   const headers = { authorization: `Basic ${auth}`, 'content-type': 'application/json' }
   // With bad credentials Jira treats the request as anonymous and returns 200 with no issues,
   // so verify the identity explicitly first.
@@ -122,12 +122,12 @@ async function fetchJira(settings: StoredSettings): Promise<{ items: JiraIssue[]
     data = await fetchJson<JiraSearchResponse>(`${base}/rest/api/3/search/jql`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ jql: settings.jql, maxResults: 100, fields: JIRA_FIELDS }),
+      body: JSON.stringify({ jql, maxResults: 100, fields: JIRA_FIELDS }),
     })
   } catch (error) {
     const status = (error as { status?: number }).status
     if (status !== 404 && status !== 405) throw error
-    const query = new URLSearchParams({ jql: settings.jql, maxResults: '100', fields: JIRA_FIELDS.join(',') })
+    const query = new URLSearchParams({ jql, maxResults: '100', fields: JIRA_FIELDS.join(',') })
     data = await fetchJson<JiraSearchResponse>(`${base}/rest/api/3/search?${query}`, { method: 'GET', headers })
   }
   const items: JiraIssue[] = (data.issues ?? []).map((issue) => {
@@ -182,6 +182,80 @@ async function resolveGithubToken(settings: StoredSettings, fresh = false): Prom
   if (env) return { token: env, source: 'environment variable' }
   if (fresh || !ghTokenCache) ghTokenCache = await ghAuthToken()
   return ghTokenCache ? { token: ghTokenCache, source: 'gh CLI login' } : null
+}
+
+/* ─────────────────────────── Jira credential discovery ─────────────────────────── */
+
+interface JiraCreds {
+  baseUrl: string
+  email: string
+  token: string
+  source: string
+}
+
+const ENV_PATTERN = /^(ATLASSIAN_|JIRA_)[A-Z0-9_]*$/
+const SHELL_ENV_TTL_MS = 10 * 60_000
+let shellEnvCache: { at: number; env: Record<string, string> } | null = null
+
+/**
+ * Desktop apps launched from the Dock do not inherit variables exported in shell rc files,
+ * so read the ATLASSIAN_* / JIRA_* variables from an interactive login shell (cached).
+ */
+function loginShellEnv(): Promise<Record<string, string>> {
+  if (shellEnvCache && Date.now() - shellEnvCache.at < SHELL_ENV_TTL_MS) return Promise.resolve(shellEnvCache.env)
+  const shell = process.env.SHELL || '/bin/zsh'
+  const marker = '__WORKBOARD_ENV__'
+  return new Promise((resolve) => {
+    execFile(shell, ['-lic', `printf '%s\\n' ${marker}; env; printf '%s\\n' ${marker}`],
+      { timeout: 8_000, maxBuffer: 1024 * 1024, env: { ...process.env, TERM: 'dumb' } },
+      (_error, stdout) => {
+        const env: Record<string, string> = {}
+        const text = String(stdout ?? '')
+        const start = text.indexOf(marker)
+        const end = text.lastIndexOf(marker)
+        if (start !== -1 && end > start) {
+          for (const line of text.slice(start + marker.length, end).split('\n')) {
+            const eq = line.indexOf('=')
+            if (eq <= 0) continue
+            const key = line.slice(0, eq)
+            if (ENV_PATTERN.test(key)) env[key] = line.slice(eq + 1)
+          }
+        }
+        shellEnvCache = { at: Date.now(), env }
+        resolve(env)
+      })
+  })
+}
+
+function envCreds(env: Record<string, string | undefined>): Partial<JiraCreds> {
+  const site = env.ATLASSIAN_SITE_NAME?.trim()
+  const url = env.JIRA_URL?.trim() || env.ATLASSIAN_BASE_URL?.trim() || (site ? (/^https?:\/\//.test(site) ? site : `https://${site}.atlassian.net`) : '')
+  return {
+    baseUrl: url.replace(/\/+$/, ''),
+    email: env.ATLASSIAN_USER_EMAIL?.trim() || env.JIRA_USERNAME?.trim() || env.JIRA_EMAIL?.trim() || '',
+    token: env.ATLASSIAN_API_TOKEN?.trim() || env.JIRA_API_TOKEN?.trim() || '',
+  }
+}
+
+/** Settings fields win; empty fields fall back to process env, then to the login shell env. */
+async function resolveJira(settings: StoredSettings): Promise<JiraCreds | null> {
+  const fromSettings = { baseUrl: settings.jiraBaseUrl, email: settings.jiraEmail, token: settings.jiraToken ?? '' }
+  if (fromSettings.baseUrl && fromSettings.email && fromSettings.token) return { ...fromSettings, source: 'settings' }
+  const processEnv = envCreds(process.env)
+  const needShell = !(fromSettings.baseUrl || processEnv.baseUrl) || !(fromSettings.email || processEnv.email) || !(fromSettings.token || processEnv.token)
+  const shellEnv = needShell ? envCreds(await loginShellEnv()) : {}
+  const pick = (key: keyof Omit<JiraCreds, 'source'>): [string, string] => {
+    if (fromSettings[key]) return [fromSettings[key], 'settings']
+    if (processEnv[key]) return [processEnv[key]!, 'environment']
+    if (shellEnv[key]) return [shellEnv[key]!, 'login shell environment']
+    return ['', '']
+  }
+  const [baseUrl, s1] = pick('baseUrl')
+  const [email, s2] = pick('email')
+  const [token, s3] = pick('token')
+  if (!baseUrl || !email || !token) return null
+  const sources = [...new Set([s1, s2, s3])]
+  return { baseUrl, email, token, source: sources.join(' + ') }
 }
 
 const PR_QUERY = `
@@ -425,8 +499,6 @@ export function apply(ctx: Context): void {
   let snapshot = readSnapshot()
   let refreshing: Promise<void> | null = null
 
-  const jiraConfigured = (): boolean => Boolean(settings.jiraBaseUrl && settings.jiraEmail && settings.jiraToken)
-
   const publicSettings = (): PublicSettings => {
     const { jiraToken, githubToken, ...rest } = settings
     return { ...rest, hasJiraToken: Boolean(jiraToken), hasGithubToken: Boolean(githubToken) }
@@ -439,21 +511,26 @@ export function apply(ctx: Context): void {
       const prev = snapshot
       const now = new Date().toISOString()
       const current = settings
+      const creds = await resolveJira(current)
       const [jira, github] = await Promise.allSettled([
-        jiraConfigured() ? fetchJira(current) : Promise.reject(new Error('Jira is not configured (site, email or API token missing)')),
+        creds
+          ? fetchJira(creds, current.jql)
+          : Promise.reject(new Error('Jira is not configured: set site, email and API token in settings, or export ATLASSIAN_SITE_NAME / ATLASSIAN_USER_EMAIL / ATLASSIAN_API_TOKEN')),
         fetchGithub(current),
       ])
       const next: WorkboardSnapshot = {
         version: 1,
         generatedAt: now,
         jira: jira.status === 'fulfilled'
-          ? { ok: true, items: jira.value.items, total: jira.value.total, fetchedAt: now, configured: true }
+          ? { ok: true, items: jira.value.items, total: jira.value.total, fetchedAt: now, configured: true, authSource: creds?.source, site: creds?.baseUrl }
           : {
             ok: false,
             items: prev?.jira.items ?? [],
             fetchedAt: prev?.jira.fetchedAt,
             error: errorText(jira.reason),
-            configured: jiraConfigured(),
+            configured: creds !== null,
+            authSource: creds?.source,
+            site: creds?.baseUrl,
           },
         github: github.status === 'fulfilled'
           ? {
@@ -572,7 +649,7 @@ export function apply(ctx: Context): void {
     return () => clearInterval(timer)
   }, `${PLUGIN_ID}: scheduler`)
 
-  log(`host half started (jira=${jiraConfigured() ? 'configured' : 'not configured'}, refreshMinutes=${settings.refreshMinutes})`)
+  log(`host half started (jira settings=${settings.jiraToken ? 'set' : 'empty, env fallback'}, refreshMinutes=${settings.refreshMinutes})`)
 }
 
 /* ─────────────────────────── HTTP helpers ─────────────────────────── */
