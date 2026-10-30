@@ -325,6 +325,7 @@ function Board(props: { store: WorkboardStore }): JSX.Element {
             <div className="wb-lane-head">
               <span className="wb-lane-dot" style={{ background: '#8250df' }} />
               <IconPr />My pull requests
+              {settings && settings.prActiveDays > 0 ? <span className="wb-pill" title="Only PRs updated within this window">last {settings.prActiveDays}d</span> : null}
               <span className="wb-count">{prs.length}</span>
             </div>
             {github && !github.ok ? (
@@ -490,6 +491,7 @@ export function SettingsForm(props: { store: WorkboardStore }): JSX.Element {
     jiraEmail: current?.jiraEmail ?? '',
     jql: current?.jql ?? DEFAULT_JQL,
     githubQuery: current?.githubQuery ?? DEFAULT_GITHUB_QUERY,
+    prActiveDays: current?.prActiveDays ?? 7,
     autoRefresh: current?.autoRefresh ?? true,
     refreshMinutes: current?.refreshMinutes ?? 5,
   }))
@@ -510,6 +512,7 @@ export function SettingsForm(props: { store: WorkboardStore }): JSX.Element {
       jiraEmail: current.jiraEmail,
       jql: current.jql,
       githubQuery: current.githubQuery,
+      prActiveDays: current.prActiveDays,
       autoRefresh: current.autoRefresh,
       refreshMinutes: current.refreshMinutes,
     })
@@ -563,6 +566,16 @@ export function SettingsForm(props: { store: WorkboardStore }): JSX.Element {
         <label>PR search query</label>
         <textarea className="wb-input" value={draft.githubQuery} onChange={(e) => set('githubQuery', e.target.value)} />
         <small>GitHub search syntax, e.g. append <code>org:your-org</code> or <code>review-requested:@me</code>. <a href="#" onClick={(e) => { e.preventDefault(); set('githubQuery', DEFAULT_GITHUB_QUERY) }}>Reset to default</a></small>
+      </div>
+      <div className="wb-field">
+        <label>Active window</label>
+        <div className="wb-inline">
+          <span>Only PRs updated in the last</span>
+          <input className="wb-input" style={{ width: 70 }} type="number" min={0} max={365} value={draft.prActiveDays}
+            onChange={(e) => set('prActiveDays', Number(e.target.value))} />
+          <span>days</span>
+        </div>
+        <small>Updates include pushes, comments and reviews. 0 = no limit. Ignored when the query already contains <code>updated:</code>.</small>
       </div>
       <div className="wb-field">
         <label>Personal access token (optional){current?.hasGithubToken ? <span className="wb-pill ok" style={{ marginLeft: 6 }}>Saved</span> : null}</label>

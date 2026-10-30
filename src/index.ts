@@ -17,6 +17,7 @@ import {
   PLUGIN_ID,
   REFRESH_API_PATH,
   SETTINGS_API_PATH,
+  effectiveGithubQuery,
   extractJiraKeys,
   normalizeSettings,
   type CheckItem,
@@ -291,7 +292,7 @@ async function fetchGithub(settings: StoredSettings): Promise<{ items: PullReque
     fetchJson<GqlResponse>('https://api.github.com/graphql', {
       method: 'POST',
       headers: { authorization: `bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ query: PR_QUERY, variables: { q: settings.githubQuery } }),
+      body: JSON.stringify({ query: PR_QUERY, variables: { q: effectiveGithubQuery(settings.githubQuery, settings.prActiveDays) } }),
     }, 45_000)
   let response: GqlResponse | undefined
   for (let attempt = 0; response === undefined; attempt += 1) {
@@ -526,6 +527,7 @@ export function apply(ctx: Context): void {
             const sourcesChanged =
               merged.jiraBaseUrl !== settings.jiraBaseUrl || merged.jiraEmail !== settings.jiraEmail ||
               merged.jql !== settings.jql || merged.githubQuery !== settings.githubQuery ||
+              merged.prActiveDays !== settings.prActiveDays ||
               merged.jiraToken !== settings.jiraToken || merged.githubToken !== settings.githubToken
             settings = merged
             writeSettings(merged)

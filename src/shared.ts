@@ -24,6 +24,8 @@ export interface WorkboardSettings {
   jiraEmail: string
   jql: string
   githubQuery: string
+  /** Only show PRs updated within this many days (0 = no limit). */
+  prActiveDays: number
   autoRefresh: boolean
   /** Auto refresh interval in minutes (1-120). */
   refreshMinutes: number
@@ -49,6 +51,7 @@ export const DEFAULT_SETTINGS: WorkboardSettings = {
   jiraEmail: '',
   jql: DEFAULT_JQL,
   githubQuery: DEFAULT_GITHUB_QUERY,
+  prActiveDays: 7,
   autoRefresh: true,
   refreshMinutes: 5,
 }
@@ -134,6 +137,7 @@ function str(value: unknown, fallback: string): string {
 export function normalizeSettings(raw: unknown): WorkboardSettings {
   const input = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   const minutes = Number(input.refreshMinutes)
+  const days = Number(input.prActiveDays)
   let jiraBaseUrl = str(input.jiraBaseUrl, DEFAULT_SETTINGS.jiraBaseUrl).replace(/\/+$/, '')
   if (jiraBaseUrl && !/^https?:\/\//i.test(jiraBaseUrl)) jiraBaseUrl = `https://${jiraBaseUrl}`
   return {
@@ -141,6 +145,9 @@ export function normalizeSettings(raw: unknown): WorkboardSettings {
     jiraEmail: str(input.jiraEmail, DEFAULT_SETTINGS.jiraEmail),
     jql: str(input.jql, DEFAULT_SETTINGS.jql) || DEFAULT_SETTINGS.jql,
     githubQuery: str(input.githubQuery, DEFAULT_SETTINGS.githubQuery) || DEFAULT_SETTINGS.githubQuery,
+    prActiveDays: Number.isFinite(days) && input.prActiveDays !== null && input.prActiveDays !== ''
+      ? Math.min(365, Math.max(0, Math.round(days)))
+      : DEFAULT_SETTINGS.prActiveDays,
     autoRefresh: typeof input.autoRefresh === 'boolean' ? input.autoRefresh : DEFAULT_SETTINGS.autoRefresh,
     refreshMinutes: Number.isFinite(minutes)
       ? Math.min(120, Math.max(1, Math.round(minutes)))
@@ -158,6 +165,16 @@ export function extractJiraKeys(...texts: string[]): string[] {
     for (const match of text.toUpperCase().matchAll(JIRA_KEY_RE)) keys.add(match[1])
   }
   return [...keys]
+}
+
+/**
+ * Build the effective GitHub search query: append `updated:>=YYYY-MM-DD` for the active window,
+ * unless the user query already constrains `updated:` itself.
+ */
+export function effectiveGithubQuery(query: string, activeDays: number, now = Date.now()): string {
+  if (activeDays <= 0 || /\bupdated:/i.test(query)) return query
+  const since = new Date(now - activeDays * 86_400_000).toISOString().slice(0, 10)
+  return `${query} updated:>=${since}`
 }
 
 export function relativeTime(iso: string | undefined, now = Date.now()): string {

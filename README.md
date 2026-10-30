@@ -13,7 +13,7 @@ A DSH plugin that puts **my Jira issues** and **my GitHub pull requests (CI / re
   - Text filter and a "Needs attention" toggle (CI failures, requested changes, conflicts)
 - Settings (gear icon on the board, or Settings > Workboard)
   - Jira: site URL (e.g. `https://your-domain.atlassian.net`), email, API token, JQL
-  - GitHub: PR search query (default `is:pr is:open author:@me archived:false`), optional personal access token
+  - GitHub: PR search query (default `is:pr is:open author:@me archived:false`), active window (default: PRs updated in the last 7 days, 0 = no limit), optional personal access token
   - Auto refresh interval (default 5 minutes)
 
 ## Authentication
