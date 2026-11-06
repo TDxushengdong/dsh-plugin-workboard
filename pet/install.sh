@@ -47,7 +47,7 @@ mkdir -p "$CONFIG_DIR"
 NODE_BIN="$NODE_BIN" CLI="$ROOT/lib/cli.js" DSH_HOME_ARG="$DSH_HOME_ARG" OPEN_APP="$OPEN_APP" ICON="$ICON" MOOD_DIR="$MOOD_DIR" CONFIG="$CONFIG_DIR/config.json" \
   "$NODE_BIN" -e '
     const fs = require("fs")
-    const config = { node: process.env.NODE_BIN, cli: process.env.CLI, dshHome: process.env.DSH_HOME_ARG, refreshMinutes: 5 }
+    const config = { node: process.env.NODE_BIN, cli: process.env.CLI, dshHome: process.env.DSH_HOME_ARG }
     if (process.env.OPEN_APP) config.openAppPath = process.env.OPEN_APP
     if (process.env.ICON) config.iconPath = process.env.ICON
     if (process.env.MOOD_DIR) {

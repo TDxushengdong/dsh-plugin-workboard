@@ -6,8 +6,12 @@
 //   excited (blue)  someone assigned me an issue or mentioned me in Jira; badges "+n" / "@n"
 //   confused (gray) the last refresh failed
 //
-// Data comes from the plugin CLI (node lib/cli.js), configured in ~/.config/workboard-pet/config.json:
-//   { "node": "/path/to/node", "cli": "/path/to/lib/cli.js", "dshHome": "/path/to/dsh/home", "refreshMinutes": 5 }
+// Data: the pet follows the Workboard board. While DSH runs, the plugin writes its snapshot to
+// <dshHome>/plugins/dsh-plugin-workboard/data.json; the pet watches that file (and settings.json) and shows exactly
+// what the board shows. When that snapshot is stale (DSH not running), the pet fetches by itself with the plugin CLI
+// (node lib/cli.js) at the board's refresh interval. Configured in ~/.config/workboard-pet/config.json:
+//   { "node": "/path/to/node", "cli": "/path/to/lib/cli.js", "dshHome": "/path/to/dsh/home" }
+// The board settings (what is shown, badges, refresh interval) also apply to the pet.
 // Click the pet for the list (items open in the browser), drag it anywhere, right-click for the same menu.
 
 import AppKit
@@ -18,12 +22,64 @@ struct PetConfig: Decodable {
     let node: String
     let cli: String
     let dshHome: String?
+    /// Ignored (older configs): the pet uses the board's refresh interval from settings.json.
     let refreshMinutes: Double?
     let openAppPath: String?
     /// Optional image (e.g. an app icon) whose dark silhouette becomes the pet; recolored per mood.
     let iconPath: String?
     /// Optional full-color image per mood ("happy", "alarm", "watching", "excited", "confused"); takes precedence over iconPath.
     let moodImages: [String: String]?
+}
+
+/// The Workboard settings the pet follows. The decoder ignores credential fields; tokens are never used or logged.
+struct BoardSettings: Decodable {
+    var showJira = true
+    var showJiraSupport = true
+    var showJiraAssigned = true
+    var showJiraMentions = true
+    var showPullRequests = true
+    var prShowFailureReasons = true
+    var badgeFailingPrs = true
+    var badgeMentions = true
+    var autoRefresh = true
+    var refreshMinutes: Double = 5
+    var petVisible = true
+    var petBubbleFailures = true
+    var petBubbleBuilds = true
+    var petBubbleReleases = true
+    var petBubbleMentions = true
+    var petBubbleAssignments = true
+    var language = "en"
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Key.self)
+        func flag(_ key: Key, _ fallback: Bool) -> Bool { (try? c.decodeIfPresent(Bool.self, forKey: key)).flatMap { $0 } ?? fallback }
+        showJira = flag(.showJira, true)
+        showJiraSupport = flag(.showJiraSupport, true)
+        showJiraAssigned = flag(.showJiraAssigned, true)
+        showJiraMentions = flag(.showJiraMentions, true)
+        showPullRequests = flag(.showPullRequests, true)
+        prShowFailureReasons = flag(.prShowFailureReasons, true)
+        badgeFailingPrs = flag(.badgeFailingPrs, true)
+        badgeMentions = flag(.badgeMentions, true)
+        autoRefresh = flag(.autoRefresh, true)
+        petVisible = flag(.petVisible, true)
+        petBubbleFailures = flag(.petBubbleFailures, true)
+        petBubbleBuilds = flag(.petBubbleBuilds, true)
+        petBubbleReleases = flag(.petBubbleReleases, true)
+        petBubbleMentions = flag(.petBubbleMentions, true)
+        petBubbleAssignments = flag(.petBubbleAssignments, true)
+        language = (try? c.decodeIfPresent(String.self, forKey: .language)).flatMap { $0 } == "zh" ? "zh" : "en"
+        refreshMinutes = min(120, max(1, (try? c.decodeIfPresent(Double.self, forKey: .refreshMinutes)).flatMap { $0 } ?? 5))
+    }
+
+    enum Key: String, CodingKey {
+        case showJira, showJiraSupport, showJiraAssigned, showJiraMentions, showPullRequests, prShowFailureReasons
+        case badgeFailingPrs, badgeMentions, autoRefresh, refreshMinutes
+        case petVisible, petBubbleFailures, petBubbleBuilds, petBubbleReleases, petBubbleMentions, petBubbleAssignments, language
+    }
 }
 
 struct Snapshot: Decodable {
@@ -35,9 +91,18 @@ struct Snapshot: Decodable {
 
 struct JiraPart: Decodable {
     let ok: Bool
+    /// false when Jira is hidden in the Workboard settings (not fetched); missing in older plugin builds.
+    let enabled: Bool?
     let error: String?
     let items: [Issue]
     let mentions: [Mention]
+    let sections: JiraSections?
+}
+
+struct JiraSections: Decodable {
+    let support: Bool
+    let assigned: Bool
+    let mentions: Bool
 }
 
 struct Issue: Decodable {
@@ -48,6 +113,7 @@ struct Issue: Decodable {
     let statusCategory: String
     let bucket: String
     let reporter: String?
+    let updated: String?
 }
 
 struct Mention: Decodable {
@@ -62,6 +128,8 @@ struct Mention: Decodable {
 
 struct GithubPart: Decodable {
     let ok: Bool
+    /// false when pull requests are hidden in the Workboard settings (not fetched).
+    let enabled: Bool?
     let error: String?
     let jenkinsLabel: String?
     let items: [PullRequest]
@@ -91,6 +159,24 @@ struct Failure: Decodable {
     let url: String?
 }
 
+/// The release worker persists this separately from the board snapshot so the pet can announce terminal/manual events.
+struct ReleaseApprovalFile: Decodable {
+    let records: [ReleaseRecord]
+}
+
+struct ReleaseRecord: Decodable {
+    let runId: Int
+    let repo: String
+    let prNumber: Int
+    let version: String
+    let url: String
+    let status: String
+    let conclusion: String?
+    let approvals: [String]
+    let cannotApprove: [String]
+    let completedAt: String?
+}
+
 enum Mood {
     case loading, happy, alarm, watching, excited, confused
 }
@@ -106,6 +192,19 @@ func parseDate(_ value: String) -> Date? {
     return ISO8601DateFormatter().date(from: value)
 }
 
+private let stampFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "yyyy-MM-dd HH:mm"
+    return f
+}()
+
+/// " · YYYY-MM-DD HH:mm" in local time, or "" when the timestamp is missing or unparsable.
+func stampSuffix(_ value: String?) -> String {
+    guard let value, let date = parseDate(value) else { return "" }
+    return " · " + stampFormatter.string(from: date)
+}
+
 /// Append one line to ~/Library/Logs/WorkboardPet.log (kept under ~200 KB).
 func petLog(_ message: String) {
     let path = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/WorkboardPet.log")
@@ -113,12 +212,14 @@ func petLog(_ message: String) {
     if let attrs = try? FileManager.default.attributesOfItem(atPath: path), (attrs[.size] as? Int ?? 0) > 200_000 {
         try? FileManager.default.removeItem(atPath: path)
     }
+    if !FileManager.default.fileExists(atPath: path) {
+        _ = FileManager.default.createFile(atPath: path, contents: nil, attributes: [.posixPermissions: 0o600])
+    }
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
     if let handle = FileHandle(forWritingAtPath: path) {
         handle.seekToEndOfFile()
         handle.write(Data(line.utf8))
         try? handle.close()
-    } else {
-        try? line.write(toFile: path, atomically: true, encoding: .utf8)
     }
 }
 
@@ -127,13 +228,64 @@ func clip(_ text: String, _ max: Int) -> String {
     return flat.count > max ? String(flat.prefix(max - 1)) + "…" : flat
 }
 
+// MARK: - Language (follows the DSH language, mirrored into settings.json by the board)
+
+/// "zh" or "en"; updated from the Workboard settings.
+var petLanguage = "en"
+
+private let strings: [String: (en: String, zh: String)] = [
+    "justNow": ("just now", "刚刚"),
+    "minutesAgo": ("{n}m ago", "{n} 分钟前"),
+    "hoursAgo": ("{n}h ago", "{n} 小时前"),
+    "daysAgo": ("{n}d ago", "{n} 天前"),
+    "app": ("Workboard", "工作看板"),
+    "buildFailed": ("{name} failed", "{name} 失败"),
+    "checksFailed": ("checks failed", "检查失败"),
+    "buildPassed": ("{name} passed ✓", "{name} 通过 ✓"),
+    "releasePassed": ("{name} {version} released ✓", "{name} {version} 生产发布完成 ✓"),
+    "releaseFailed": ("{name} {version} release failed", "{name} {version} 生产发布失败"),
+    "releaseApproval": ("{name} {version} needs approval", "{name} {version} 等待人工审批"),
+    "allGreen": ("All checks green", "全部检查通过"),
+    "mentionedYou": ("{name} mentioned you", "{name} 提及了你"),
+    "newSupport": ("New support ticket", "新的支持工单"),
+    "newAssignment": ("New assignment", "新的分配"),
+    "from": (" from {name}", "，来自 {name}"),
+    "summary": ("{app} · {failing} failing PR(s) ({unread} unread) · {issues} new issue(s) · {mentions} new mention(s) · updated {time}",
+                "{app} · {failing} 个 PR 失败（{unread} 个未读）· {issues} 个新 issue · {mentions} 条新提及 · 更新于 {time}"),
+    "refreshing": ("{app} · refreshing…", "{app} · 刷新中…"),
+    "updated": ("{app} · updated {time}", "{app} · 更新于 {time}"),
+    "failingPrs": ("Failing PRs ({n})", "失败的 PR（{n}）"),
+    "allGreenItem": ("All green", "全部通过"),
+    "read": ("  (read)", "  （已读）"),
+    "myPrs": ("My PRs ({n})", "我的 PR（{n}）"),
+    "assignedToMe": ("Assigned to me ({n} new)", "分配给我的（{n} 个新）"),
+    "nothingOpen": ("Nothing open", "没有未完成的"),
+    "support": ("Support · ", "支持 · "),
+    "mentions": ("Mentions ({n} new)", "提及我的（{n} 条新）"),
+    "noMentions": ("No recent mentions", "最近没有人提及你"),
+    "new": ("NEW", "新"),
+    "on": ("on", "在"),
+    "markRead": ("Mark all as read", "全部标为已读"),
+    "refreshNow": ("Refresh now", "立即刷新"),
+    "openDsh": ("Open DSH", "打开 DSH"),
+    "quit": ("Quit Workboard Pet", "退出工作看板宠物"),
+]
+
+/// Localized string with `{name}` placeholders.
+func L(_ key: String, _ params: [String: Any] = [:]) -> String {
+    guard let entry = strings[key] else { return key }
+    var text = petLanguage == "zh" ? entry.zh : entry.en
+    for (name, value) in params { text = text.replacingOccurrences(of: "{\(name)}", with: "\(value)") }
+    return text
+}
+
 func relative(_ date: Date?) -> String {
     guard let date else { return "-" }
     let s = Int(Date().timeIntervalSince(date))
-    if s < 60 { return "just now" }
-    if s < 3600 { return "\(s / 60)m ago" }
-    if s < 86400 { return "\(s / 3600)h ago" }
-    return "\(s / 86400)d ago"
+    if s < 60 { return L("justNow") }
+    if s < 3600 { return L("minutesAgo", ["n": s / 60]) }
+    if s < 86400 { return L("hoursAgo", ["n": s / 3600]) }
+    return L("daysAgo", ["n": s / 86400])
 }
 
 // MARK: - State
@@ -167,6 +319,15 @@ final class PetState {
         get { defaults.bool(forKey: "passedInitialized") }
         set { defaults.set(newValue, forKey: "passedInitialized") }
     }
+    /// Production release terminal/manual event keys already observed by the pet.
+    var knownReleaseEvents: Set<String> {
+        get { Set(defaults.stringArray(forKey: "knownReleaseEvents") ?? []) }
+        set { defaults.set(Array(newValue), forKey: "knownReleaseEvents") }
+    }
+    var releasesInitialized: Bool {
+        get { defaults.bool(forKey: "releasesInitialized") }
+        set { defaults.set(newValue, forKey: "releasesInitialized") }
+    }
     /// Failure signatures acknowledged with "Mark all as read".
     var acknowledgedFailing: Set<String> {
         get { Set(defaults.stringArray(forKey: "acknowledgedFailing") ?? []) }
@@ -184,7 +345,17 @@ final class PetState {
         set { defaults.set(newValue, forKey: "initialized") }
     }
 
-    var failingPRs: [PullRequest] { snapshot?.github?.items.filter { $0.overall == "failure" } ?? [] }
+    /// The board settings; applied right away, even before the data is fetched again with them.
+    var board = BoardSettings()
+
+    /// Whether each part of the board is shown (and therefore fetched) by the Workboard settings.
+    var showsPRs: Bool { board.showPullRequests && snapshot?.github?.enabled != false }
+    var showsSupport: Bool { board.showJira && board.showJiraSupport && snapshot?.jira?.enabled != false && snapshot?.jira?.sections?.support != false }
+    var showsAssigned: Bool { board.showJira && board.showJiraAssigned && snapshot?.jira?.enabled != false && snapshot?.jira?.sections?.assigned != false }
+    var showsIssues: Bool { showsSupport || showsAssigned }
+    var showsMentions: Bool { board.showJira && board.showJiraMentions && snapshot?.jira?.enabled != false && snapshot?.jira?.sections?.mentions != false }
+
+    var failingPRs: [PullRequest] { showsPRs ? snapshot?.github?.items.filter { $0.overall == "failure" } ?? [] : [] }
     /// Preview only: treat every current failure as acknowledged without touching the stored state.
     var previewAcknowledged = false
     var unacknowledgedFailing: [PullRequest] {
@@ -192,9 +363,13 @@ final class PetState {
         let acknowledged = acknowledgedFailing
         return failingPRs.filter { !acknowledged.contains(signature($0)) }
     }
-    var openIssues: [Issue] { snapshot?.jira?.items.filter { $0.statusCategory != "done" } ?? [] }
+    var openIssues: [Issue] {
+        (snapshot?.jira?.items ?? []).filter { issue in
+            issue.statusCategory != "done" && (issue.bucket == "support" ? showsSupport : showsAssigned)
+        }
+    }
     var newIssues: [Issue] { openIssues.filter { !seenIssueKeys.contains($0.key) } }
-    var mentions: [Mention] { snapshot?.jira?.mentions ?? [] }
+    var mentions: [Mention] { showsMentions ? snapshot?.jira?.mentions ?? [] : [] }
     var newMentions: [Mention] { mentions.filter { (parseDate($0.created) ?? .distantPast) > mentionsSeenAt } }
 
     var sourceError: String? {
@@ -218,7 +393,9 @@ final class PetState {
     func markAllRead() {
         seenIssueKeys = seenIssueKeys.union(openIssues.map(\.key))
         mentionsSeenAt = Date()
-        acknowledgedFailing = Set(failingPRs.map(signature))
+        // Add instead of replace: during a failed GitHub fetch failingPRs is empty, and replacing would
+        // forget earlier acknowledgements. Gone failures are pruned in announce() after a good fetch.
+        acknowledgedFailing = acknowledgedFailing.union(failingPRs.map(signature))
     }
 
     /// The first successful load marks everything as seen except mentions from the last 24 hours.
@@ -695,12 +872,12 @@ final class PetView: NSView {
         let newIssues = state.newIssues.count
         let newMentions = state.newMentions.count
         let top = bounds.maxY - 20
-        if failing > 0 {
+        if failing > 0 && state.board.badgeFailingPrs {
             let fresh = !state.unacknowledgedFailing.isEmpty
             badge("PR \(failing)", fill: fresh ? color(0xE5484D) : color(0x8C96A5), at: NSPoint(x: 2, y: top))
         }
         var rightX = bounds.maxX - 2
-        if newMentions > 0 {
+        if newMentions > 0 && state.board.badgeMentions {
             badge("@\(newMentions)", fill: color(0x3B6EF6), at: NSPoint(x: rightX, y: top), alignRight: true)
             rightX -= 34
         }
@@ -758,6 +935,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var bubbleView: BubbleView!
     var bubbleTimer: Timer?
     var refreshTimer: Timer?
+    var releaseBubbleQueue: [(record: ReleaseRecord, key: String)] = []
+    var releaseQueueTimer: Timer?
     var lastBubbleKey = ""
 
     static let configPath = (NSHomeDirectory() as NSString).appendingPathComponent(".config/workboard-pet/config.json")
@@ -775,13 +954,126 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if stickers == nil, let path = config?.iconPath { silhouette = SilhouetteArt(path: path) }
         buildWindows()
         Timer.scheduledTimer(withTimeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in self?.petView.tick() }
-        let minutes = max(1, config?.refreshMinutes ?? 5)
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: minutes * 60, repeats: true) { [weak self] _ in self?.refresh() }
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.refresh() }
+        // Follow the board: check its snapshot and settings every few seconds (cheap file stats, no network).
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.sync() }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.removeStatus()
         }
-        refresh()
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            // Give DSH a moment to refresh the board after waking up before fetching by ourselves.
+            self?.wokeAt = Date()
+        }
+        sync()
+        applyVisibility(force: true)
     }
+
+    // MARK: Visibility ("Show the pet on the desktop" in the Workboard settings)
+
+    var shown: Bool?
+
+    func applyVisibility(force: Bool = false) {
+        let visible = state.board.petVisible
+        guard force || visible != shown else { return }
+        shown = visible
+        if visible {
+            petWindow.orderFrontRegardless()
+        } else {
+            hideBubble()
+            petWindow.orderOut(nil)
+        }
+        if !force { petLog(visible ? "shown (Workboard settings)" : "hidden (Workboard settings)") }
+        writeStatus()
+    }
+
+    /// Lets the Workboard settings page say whether the pet is running and shown.
+    var statusPath: String? { pluginDir.map { ($0 as NSString).appendingPathComponent("pet-status.json") } }
+
+    func writeStatus() {
+        guard let path = statusPath else { return }
+        let body: [String: Any] = ["pid": Int(ProcessInfo.processInfo.processIdentifier), "visible": shown ?? false,
+                                   "updatedAt": ISO8601DateFormatter().string(from: Date())]
+        if let data = try? JSONSerialization.data(withJSONObject: body) {
+            try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        }
+    }
+
+    func removeStatus() {
+        guard let path = statusPath else { return }
+        try? FileManager.default.removeItem(atPath: path)
+    }
+
+    // MARK: Data (follow the board, fall back to the CLI)
+
+    var wokeAt: Date?
+    var lastDataMtime: Date?
+    var lastSettingsMtime: Date?
+    var lastReleaseMtime: Date?
+    var lastCliAt: Date?
+
+    var pluginDir: String? { config?.dshHome.map { ($0 as NSString).appendingPathComponent("plugins/dsh-plugin-workboard") } }
+
+    func mtime(_ path: String) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+    }
+
+    /// Settings first (applied at once), then the board snapshot; fetch with the CLI only when the board is not refreshing.
+    func sync() {
+        guard let dir = pluginDir else { return }
+        let settingsPath = (dir as NSString).appendingPathComponent("settings.json")
+        var settingsChanged = false
+        if let m = mtime(settingsPath), m != lastSettingsMtime {
+            let first = lastSettingsMtime == nil
+            lastSettingsMtime = m
+            if let data = FileManager.default.contents(atPath: settingsPath), let board = try? JSONDecoder().decode(BoardSettings.self, from: data) {
+                state.board = board
+                petLanguage = board.language
+                settingsChanged = !first
+                if !first {
+                    petLog("board settings changed: prs=\(board.showPullRequests) jira=\(board.showJira) support=\(board.showJiraSupport) " +
+                           "assigned=\(board.showJiraAssigned) mentions=\(board.showJiraMentions) lang=\(board.language) refresh=\(board.autoRefresh ? "\(Int(board.refreshMinutes))m" : "off")")
+                }
+                petView.toolTip = summaryLine()
+                petView.needsDisplay = true
+                if shown != nil { applyVisibility() }
+            }
+        }
+
+        let releasePath = (dir as NSString).appendingPathComponent("release-approval-state.json")
+        if let m = mtime(releasePath), m != lastReleaseMtime {
+            lastReleaseMtime = m
+            if let data = FileManager.default.contents(atPath: releasePath),
+               let releases = try? JSONDecoder().decode(ReleaseApprovalFile.self, from: data) {
+                announceReleases(releases.records)
+            }
+        }
+
+        let dataPath = (dir as NSString).appendingPathComponent("data.json")
+        if let m = mtime(dataPath), m != lastDataMtime {
+            lastDataMtime = m
+            if let data = FileManager.default.contents(atPath: dataPath), let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) {
+                let at = snapshot.generatedAt.flatMap(parseDate) ?? m
+                // Ignore a board snapshot older than what the CLI just fetched.
+                if lastCliAt.map({ at >= $0 }) ?? true {
+                    apply(.success(snapshot), source: "board", at: at)
+                    return
+                }
+            }
+        }
+
+        // The board refreshes every refreshMinutes while DSH runs; a much older snapshot means DSH is not running.
+        let interval = state.board.refreshMinutes * 60
+        let newest = [lastDataMtime, lastCliAt].compactMap { $0 }.max()
+        let boardAlive = lastDataMtime.map { Date().timeIntervalSince($0) < interval + 90 } ?? false
+        if let woke = wokeAt {
+            if Date().timeIntervalSince(woke) < 90 { return }
+            wokeAt = nil
+        }
+        // A hidden pet does not fetch on its own; it still follows the board snapshot quietly.
+        if !boardAlive && state.board.petVisible && (settingsChanged || (state.board.autoRefresh && (newest.map { Date().timeIntervalSince($0) >= interval } ?? true))) {
+            refresh()
+        }
+    }
+
 
     func loadConfig() {
         guard let data = FileManager.default.contents(atPath: Self.configPath) else {
@@ -808,7 +1100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         petView.onClick = { [weak self] in self?.showMenu() }
         petView.onMoved = { [weak self] in self?.positionBubble() }
         petWindow.contentView = petView
-        petWindow.orderFrontRegardless()
+        // Shown by applyVisibility() once the Workboard settings are read.
 
         bubbleWindow = makePanel(NSRect(x: 0, y: 0, width: 200, height: 60))
         bubbleView = BubbleView(frame: bubbleWindow.contentView!.bounds)
@@ -840,30 +1132,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         state.refreshing = true
+        petView.needsDisplay = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let result = Self.runCli(config)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.state.refreshing = false
-                self.state.lastRefresh = Date()
-                switch result {
-                case .success(let snapshot):
-                    self.state.snapshot = snapshot
-                    self.state.lastError = nil
-                    self.state.initializeIfNeeded()
-                    self.announce()
-                    let failing = self.state.failingPRs.map { "\(self.repoShort($0.repo))#\($0.number)" }.joined(separator: ",")
-                    petLog("refresh ok: mood=\(self.state.mood) failing=[\(failing)] unread-failing=\(self.state.unacknowledgedFailing.count) " +
-                           "new-issues=\(self.state.newIssues.count) new-mentions=\(self.state.newMentions.count) " +
-                           "jira=\(snapshot.jira?.ok == true ? "ok" : (snapshot.jira?.error ?? "missing")) github=\(snapshot.github?.ok == true ? "ok" : (snapshot.github?.error ?? "missing"))")
-                case .failure(let error):
-                    self.state.lastError = error.localizedDescription
-                    petLog("refresh failed: \(error.localizedDescription)")
-                }
-                self.petView.toolTip = self.summaryLine()
-                self.petView.needsDisplay = true
+                self.lastCliAt = Date()
+                self.apply(result, source: "cli", at: Date())
             }
         }
+    }
+
+    func apply(_ result: Result<Snapshot, Error>, source: String, at: Date) {
+        state.lastRefresh = at
+        switch result {
+        case .success(let snapshot):
+            state.snapshot = snapshot
+            state.lastError = nil
+            state.initializeIfNeeded()
+            announce()
+            let failing = state.failingPRs.map { "\(repoShort($0.repo))#\($0.number)" }.joined(separator: ",")
+            let jira = snapshot.jira?.enabled == false ? "hidden" : snapshot.jira?.ok == true ? "ok" : (snapshot.jira?.error ?? "missing")
+            let github = snapshot.github?.enabled == false ? "hidden" : snapshot.github?.ok == true ? "ok" : (snapshot.github?.error ?? "missing")
+            petLog("refresh ok (\(source)): mood=\(state.mood) failing=[\(failing)] unread-failing=\(state.unacknowledgedFailing.count) " +
+                   "issues=\(state.openIssues.count) new-issues=\(state.newIssues.count) mentions=\(state.mentions.count) new-mentions=\(state.newMentions.count) " +
+                   "jira=\(jira) github=\(github)")
+        case .failure(let error):
+            state.lastError = error.localizedDescription
+            petLog("refresh failed (\(source)): \(error.localizedDescription)")
+        }
+        petView.toolTip = summaryLine()
+        petView.needsDisplay = true
     }
 
     static func runCli(_ config: PetConfig) -> Result<Snapshot, Error> {
@@ -898,50 +1198,118 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Bubble
 
+    func releaseEventKey(_ record: ReleaseRecord) -> String? {
+        if record.status == "completed", let conclusion = record.conclusion {
+            return "\(record.runId)|completed|\(conclusion)"
+        }
+        if !record.cannotApprove.isEmpty {
+            return "\(record.runId)|blocked|\(record.cannotApprove.sorted().joined(separator: ","))"
+        }
+        return nil
+    }
+
+    /// Release state is independent of the board snapshot. The first read establishes a baseline; later events bubble once.
+    func announceReleases(_ records: [ReleaseRecord]) {
+        let keyed = records.compactMap { record -> (record: ReleaseRecord, key: String)? in
+            releaseEventKey(record).map { (record, $0) }
+        }
+        let known = state.knownReleaseEvents
+        let fresh = state.releasesInitialized ? keyed.filter { !known.contains($0.key) } : []
+        state.releasesInitialized = true
+        guard state.board.petBubbleReleases else {
+            state.knownReleaseEvents = known.union(keyed.map(\.key))
+            return
+        }
+
+        let ordered = fresh.sorted { left, right in
+            func priority(_ record: ReleaseRecord) -> Int {
+                if record.status == "completed" && record.conclusion != "success" { return 0 }
+                if !record.cannotApprove.isEmpty { return 1 }
+                return 2
+            }
+            return priority(left.record) < priority(right.record)
+        }
+        guard !ordered.isEmpty else { return }
+        state.knownReleaseEvents = known.union(ordered.map(\.key))
+        releaseBubbleQueue.append(contentsOf: ordered)
+        showNextReleaseBubble()
+    }
+
+    func showNextReleaseBubble() {
+        guard releaseQueueTimer == nil, !releaseBubbleQueue.isEmpty else { return }
+        let event = releaseBubbleQueue.removeFirst()
+        let record = event.record
+        let service = repoShort(record.repo)
+        if record.status == "completed", record.conclusion == "success" {
+            let approved = record.approvals.isEmpty ? "" : "\n\(record.approvals.joined(separator: ", "))"
+            showBubble(L("releasePassed", ["name": service, "version": record.version]) + approved,
+                       tint: .systemGreen, key: "release-\(event.key)")
+        } else if record.status == "completed" {
+            showBubble(L("releaseFailed", ["name": service, "version": record.version]) + "\nPR #\(record.prNumber)",
+                       tint: .systemRed, key: "release-\(event.key)")
+        } else {
+            showBubble(L("releaseApproval", ["name": service, "version": record.version]) + "\n\(record.cannotApprove.joined(separator: ", "))",
+                       tint: .systemOrange, key: "release-\(event.key)")
+        }
+        releaseQueueTimer = Timer.scheduledTimer(withTimeInterval: 13, repeats: false) { [weak self] _ in
+            self?.releaseQueueTimer = nil
+            self?.showNextReleaseBubble()
+        }
+    }
+
     /// Speak up once per new event: newly failing PRs first, then new mentions, then new assignments.
     func announce() {
-        let failing = state.failingPRs
+        // Only a successful GitHub fetch says anything about failures. When it failed (e.g. a timeout right
+        // after the Mac wakes up) the PR list is empty, which must not clear the announced / acknowledged
+        // state; otherwise the next good refresh would announce every acknowledged failure again.
+        let githubOk = state.snapshot?.github?.ok == true && state.showsPRs
+        let failing = githubOk ? state.failingPRs : []
         let known = state.knownFailing
         let newlyFailing = failing.filter { !known.contains(state.signature($0)) }
-        state.knownFailing = Set(failing.map(state.signature))
-        // Drop acknowledgements of failures that are gone, so a recurrence alarms again.
-        state.acknowledgedFailing = state.acknowledgedFailing.intersection(state.knownFailing)
+        if githubOk {
+            state.knownFailing = Set(failing.map(state.signature))
+            // Drop acknowledgements of failures that are gone, so a recurrence alarms again.
+            state.acknowledgedFailing = state.acknowledgedFailing.intersection(state.knownFailing)
+        }
         let label = state.snapshot?.github?.jenkinsLabel ?? "Jenkins"
 
         // Jenkins builds that passed since the last refresh (the first run only records them).
-        let passedPairs = (state.snapshot?.github?.items ?? []).flatMap { pr in
+        let passedPairs = (githubOk ? state.snapshot?.github?.items ?? [] : []).flatMap { pr in
             pr.jenkins.filter { $0.state == "success" }.map { (pr: pr, build: $0, key: "\(pr.id)|\($0.name)|\($0.url ?? "")") }
         }
         let knownPassed = state.knownPassed
         let freshPassed = state.passedInitialized ? passedPairs.filter { !knownPassed.contains($0.key) } : []
-        if state.snapshot?.github?.ok == true {
+        if githubOk {
             state.knownPassed = Set(passedPairs.map(\.key))
             state.passedInitialized = true
         }
 
-        if let pr = newlyFailing.first {
+        // One bubble per refresh, by priority; event kinds switched off in the settings fall through to the next one.
+        let board = state.board
+        if board.petBubbleFailures, let pr = newlyFailing.first {
             let failedBuild = pr.jenkins.first { $0.state == "failure" || $0.state == "error" }
-            let what = failedBuild.map { "\(label) \($0.name) failed" } ?? (pr.failures.first.map { "\($0.source) failed" } ?? "checks failed")
-            let reason = pr.failures.first.map { "\n\(clip($0.summary, 80))" } ?? ""
+            let what = failedBuild.map { L("buildFailed", ["name": "\(label) \($0.name)"]) }
+                ?? (pr.failures.first.map { L("buildFailed", ["name": $0.source]) } ?? L("checksFailed"))
+            let reason = state.board.prShowFailureReasons ? pr.failures.first.map { "\n\(clip($0.summary, 80))" } ?? "" : ""
             showBubble("\(what)\n\(repoShort(pr.repo))#\(pr.number)\(reason)", tint: .systemRed, key: "fail-\(pr.id)")
-        } else if let first = freshPassed.first {
+        } else if board.petBubbleBuilds, let first = freshPassed.first {
             let builds = freshPassed.filter { $0.pr.id == first.pr.id }.map(\.build.name).joined(separator: ", ")
-            let green = first.pr.overall == "success" ? "\nAll checks green" : ""
-            showBubble("\(label) \(builds) passed ✓\n\(repoShort(first.pr.repo))#\(first.pr.number) \(clip(first.pr.title, 60))\(green)",
+            let green = first.pr.overall == "success" ? "\n" + L("allGreen") : ""
+            showBubble("\(L("buildPassed", ["name": "\(label) \(builds)"]))\n\(repoShort(first.pr.repo))#\(first.pr.number) \(clip(first.pr.title, 60))\(green)",
                        tint: .systemGreen, key: "pass-\(first.key)")
-        } else if let mention = state.newMentions.first {
-            showBubble("\(mention.author) mentioned you\n\(mention.issueKey): \(clip(mention.excerpt, 70))", tint: .systemBlue, key: "m-\(mention.id)")
-        } else if let issue = state.newIssues.first {
-            let from = issue.reporter.map { " from \($0)" } ?? ""
-            showBubble("New \(issue.bucket == "support" ? "support ticket" : "assignment")\(from)\n\(issue.key): \(clip(issue.summary, 70))",
+        } else if board.petBubbleMentions, let mention = state.newMentions.first {
+            showBubble("\(L("mentionedYou", ["name": mention.author]))\(stampSuffix(mention.created))\n\(mention.issueKey): \(clip(mention.excerpt, 70))", tint: .systemBlue, key: "m-\(mention.id)")
+        } else if board.petBubbleAssignments, let issue = state.newIssues.first {
+            let from = issue.reporter.map { L("from", ["name": $0]) } ?? ""
+            showBubble("\(issue.bucket == "support" ? L("newSupport") : L("newAssignment"))\(from)\(stampSuffix(issue.updated))\n\(issue.key): \(clip(issue.summary, 70))",
                        tint: .systemOrange, key: "i-\(issue.key)")
         }
     }
 
     func showBubble(_ text: String, tint: NSColor, key: String) {
-        guard key != lastBubbleKey else { return }
+        guard key != lastBubbleKey, state.board.petVisible else { return }
         lastBubbleKey = key
-        petLog("bubble: \(text.replacingOccurrences(of: "\n", with: " | "))")
+        petLog("bubble shown: \(key)")
         bubbleView.text = text
         bubbleView.tint = tint
         let size = BubbleView.size(for: text)
@@ -971,14 +1339,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func summaryLine() -> String {
         let updated = relative(state.lastRefresh)
-        if let error = state.sourceError, state.snapshot == nil { return "Workboard: \(error)" }
-        return "Workboard · \(state.failingPRs.count) failing PR(s) (\(state.unacknowledgedFailing.count) unread) · \(state.newIssues.count) new issue(s) · \(state.newMentions.count) new mention(s) · updated \(updated)"
+        if let error = state.sourceError, state.snapshot == nil { return "\(L("app")): \(error)" }
+        return L("summary", ["app": L("app"), "failing": state.failingPRs.count, "unread": state.unacknowledgedFailing.count,
+                             "issues": state.newIssues.count, "mentions": state.newMentions.count, "time": updated])
     }
 
     func showMenu() {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let header = NSMenuItem(title: state.refreshing ? "Workboard · refreshing…" : "Workboard · updated \(relative(state.lastRefresh))", action: nil, keyEquivalent: "")
+        let header = NSMenuItem(title: state.refreshing ? L("refreshing", ["app": L("app")]) : L("updated", ["app": L("app"), "time": relative(state.lastRefresh)]),
+                                action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
         if let error = state.sourceError {
@@ -986,60 +1356,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let label = state.snapshot?.github?.jenkinsLabel ?? "Jenkins"
-        menu.addItem(.separator())
         let acknowledged = state.acknowledgedFailing
-        addSection(menu, "Failing PRs (\(state.failingPRs.count))")
-        if state.failingPRs.isEmpty { addInfo(menu, "    All green") }
-        for pr in state.failingPRs {
-            let seenMark = acknowledged.contains(state.signature(pr)) ? "  (read)" : ""
-            let builds = pr.jenkins.filter { $0.state == "failure" || $0.state == "error" }.map { "\(label) \($0.name)" }
-            let ci = pr.ciState == "failure" ? ["CI"] : []
-            addLink(menu, "✗ \(repoShort(pr.repo))#\(pr.number)  \((ci + builds).joined(separator: ", "))\(seenMark)", pr.url, tip: pr.title)
-            for failure in pr.failures.prefix(3) {
-                addLink(menu, "      \(failure.source): \(clip(failure.summary, 70))", failure.url ?? pr.url, tip: failure.summary)
-            }
-        }
-
-        let others = (state.snapshot?.github?.items ?? []).filter { $0.overall != "failure" }
-        if !others.isEmpty {
+        if state.showsPRs {
             menu.addItem(.separator())
-            addSection(menu, "My PRs (\(others.count))")
-            for pr in others.prefix(10) {
-                func mark(_ s: String) -> String { s == "success" ? "✓" : (s == "failure" || s == "error") ? "✗" : s == "pending" ? "⏳" : "–" }
-                let builds = pr.jenkins.map { "\($0.name) \(mark($0.state))" }.joined(separator: " · ")
-                let lead = pr.overall == "success" ? "✓" : pr.overall == "pending" ? "⏳" : "•"
-                let detail = [pr.ciState != "none" ? "CI \(mark(pr.ciState))" : "", builds.isEmpty ? "" : "\(label) \(builds)"]
-                    .filter { !$0.isEmpty }.joined(separator: "  ")
-                addLink(menu, "\(lead) \(repoShort(pr.repo))#\(pr.number)  \(detail)", pr.url, tip: pr.title)
+            addSection(menu, L("failingPrs", ["n": state.failingPRs.count]))
+            if state.failingPRs.isEmpty { addInfo(menu, "    " + L("allGreenItem")) }
+            for pr in state.failingPRs {
+                let seenMark = acknowledged.contains(state.signature(pr)) ? L("read") : ""
+                let builds = pr.jenkins.filter { $0.state == "failure" || $0.state == "error" }.map { "\(label) \($0.name)" }
+                let ci = pr.ciState == "failure" ? ["CI"] : []
+                addLink(menu, "✗ \(repoShort(pr.repo))#\(pr.number)  \((ci + builds).joined(separator: ", "))\(seenMark)", pr.url, tip: pr.title)
+                for failure in pr.failures.prefix(state.board.prShowFailureReasons ? 3 : 0) {
+                    addLink(menu, "      \(failure.source): \(clip(failure.summary, 70))", failure.url ?? pr.url, tip: failure.summary)
+                }
+            }
+
+            let others = (state.snapshot?.github?.items ?? []).filter { $0.overall != "failure" }
+            if !others.isEmpty {
+                menu.addItem(.separator())
+                addSection(menu, L("myPrs", ["n": others.count]))
+                for pr in others.prefix(10) {
+                    func mark(_ s: String) -> String { s == "success" ? "✓" : (s == "failure" || s == "error") ? "✗" : s == "pending" ? "⏳" : "–" }
+                    let builds = pr.jenkins.map { "\($0.name) \(mark($0.state))" }.joined(separator: " · ")
+                    let lead = pr.overall == "success" ? "✓" : pr.overall == "pending" ? "⏳" : "•"
+                    let detail = [pr.ciState != "none" ? "CI \(mark(pr.ciState))" : "", builds.isEmpty ? "" : "\(label) \(builds)"]
+                        .filter { !$0.isEmpty }.joined(separator: "  ")
+                    addLink(menu, "\(lead) \(repoShort(pr.repo))#\(pr.number)  \(detail)", pr.url, tip: pr.title)
+                }
             }
         }
 
         let issues = state.openIssues
         let seen = state.seenIssueKeys
-        menu.addItem(.separator())
-        addSection(menu, "Assigned to me (\(state.newIssues.count) new)")
-        if issues.isEmpty { addInfo(menu, "    Nothing open") }
-        for issue in issues.prefix(10) {
-            let mark = seen.contains(issue.key) ? "•" : "NEW"
-            let kind = issue.bucket == "support" ? "Support · " : ""
-            addLink(menu, "\(mark) \(issue.key)  \(clip(issue.summary, 60))  [\(kind)\(issue.status)]", issue.url, tip: issue.summary)
+        if state.showsIssues {
+            menu.addItem(.separator())
+            addSection(menu, L("assignedToMe", ["n": state.newIssues.count]))
+            if issues.isEmpty { addInfo(menu, "    " + L("nothingOpen")) }
+            for issue in issues.prefix(10) {
+                let mark = seen.contains(issue.key) ? "•" : L("new")
+                let kind = issue.bucket == "support" ? L("support") : ""
+                addLink(menu, "\(mark) \(issue.key)  \(clip(issue.summary, 60))  [\(kind)\(issue.status)]", issue.url, tip: issue.summary)
+            }
         }
 
         let since = state.mentionsSeenAt
-        menu.addItem(.separator())
-        addSection(menu, "Mentions (\(state.newMentions.count) new)")
-        if state.mentions.isEmpty { addInfo(menu, "    No recent mentions") }
-        for mention in state.mentions.prefix(6) {
-            let isNew = (parseDate(mention.created) ?? .distantPast) > since
-            addLink(menu, "\(isNew ? "NEW" : "•") \(mention.author) on \(mention.issueKey) · \(relative(parseDate(mention.created)))  \(clip(mention.excerpt, 55))",
-                    mention.commentUrl, tip: mention.excerpt)
+        if state.showsMentions {
+            menu.addItem(.separator())
+            addSection(menu, L("mentions", ["n": state.newMentions.count]))
+            if state.mentions.isEmpty { addInfo(menu, "    " + L("noMentions")) }
+            for mention in state.mentions.prefix(6) {
+                let isNew = (parseDate(mention.created) ?? .distantPast) > since
+                addLink(menu, "\(isNew ? L("new") : "•") \(mention.author) \(L("on")) \(mention.issueKey) · \(relative(parseDate(mention.created)))  \(clip(mention.excerpt, 55))",
+                        mention.commentUrl, tip: mention.excerpt)
+            }
         }
 
         menu.addItem(.separator())
-        addAction(menu, "Mark all as read", #selector(markRead))
-        addAction(menu, "Refresh now", #selector(refreshNow))
-        if config?.openAppPath != nil { addAction(menu, "Open DSH", #selector(openApp)) }
-        addAction(menu, "Quit Workboard Pet", #selector(quit))
+        addAction(menu, L("markRead"), #selector(markRead))
+        addAction(menu, L("refreshNow"), #selector(refreshNow))
+        if config?.openAppPath != nil { addAction(menu, L("openDsh"), #selector(openApp)) }
+        addAction(menu, L("quit"), #selector(quit))
 
         hideBubble()
         menu.popUp(positioning: nil, at: NSPoint(x: petView.bounds.midX, y: petView.bounds.maxY - 8), in: petView)
@@ -1175,6 +1551,26 @@ if let index = CommandLine.arguments.firstIndex(of: "--render-stickers"), index 
 if let index = CommandLine.arguments.firstIndex(of: "--render-preview"), index + 1 < CommandLine.arguments.count {
     _ = NSApplication.shared
     renderPreview(to: CommandLine.arguments[index + 1])
+    exit(0)
+}
+
+if CommandLine.arguments.contains("--release-self-test") {
+    petLanguage = "zh"
+    let delegate = AppDelegate()
+    let success = ReleaseRecord(runId: 101, repo: "ExampleOrg/example-service", prNumber: 42, version: "1.2.3",
+                                url: "https://example.test/run/101", status: "completed", conclusion: "success",
+                                approvals: ["prod-uk", "prod-eu"], cannotApprove: [], completedAt: "2026-01-02T09:00:00Z")
+    let blocked = ReleaseRecord(runId: 102, repo: "ExampleOrg/example-service", prNumber: 42, version: "1.2.3",
+                                url: "https://example.test/run/102", status: "in_progress", conclusion: nil,
+                                approvals: ["prod-uk"], cannotApprove: ["prod-ca"], completedAt: nil)
+    guard delegate.releaseEventKey(success) == "101|completed|success",
+          delegate.releaseEventKey(blocked) == "102|blocked|prod-ca",
+          L("releasePassed", ["name": delegate.repoShort(success.repo), "version": success.version]).contains("生产发布完成"),
+          L("releaseApproval", ["name": delegate.repoShort(blocked.repo), "version": blocked.version]).contains("等待人工审批") else {
+        fputs("release self-test failed\n", stderr)
+        exit(1)
+    }
+    print("release self-test passed")
     exit(0)
 }
 
