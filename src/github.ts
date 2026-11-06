@@ -9,6 +9,9 @@ import { fetchJson, log, mapLimit } from './util.js'
 import {
   effectiveGithubQuery,
   extractJiraKeys,
+  parseEnvironments,
+  splitList,
+  type EnvSpec,
   type BuildStatus,
   type CheckItem,
   type CheckState,
@@ -43,7 +46,7 @@ function ghAuthToken(): Promise<string | null> {
   })
 }
 
-async function resolveGithubToken(settings: Settings, fresh = false): Promise<{ token: string; source: string } | null> {
+export async function resolveGithubToken(settings: Settings, fresh = false): Promise<{ token: string; source: string } | null> {
   if (settings.githubToken) return { token: settings.githubToken, source: 'settings token' }
   const env = process.env.GITHUB_TOKEN || process.env.GH_TOKEN
   if (env) return { token: env, source: 'environment variable' }
@@ -54,9 +57,10 @@ async function resolveGithubToken(settings: Settings, fresh = false): Promise<{ 
 /* ─────────────────────────── Jenkins access ─────────────────────────── */
 
 async function resolveJenkins(settings: Settings): Promise<JenkinsAccess> {
-  const url = settings.jenkinsUrl || (await lookupEnv(['KCI_URL', 'JENKINS_URL']))?.value || ''
-  const user = (await lookupEnv(['KCI_USERNAME', 'JENKINS_USER', 'JENKINS_USERNAME']))?.value
-  const token = (await lookupEnv(['KCI_TOKEN', 'JENKINS_API_TOKEN', 'JENKINS_TOKEN']))?.value
+  // KCI_* names are still read for compatibility with existing shell setups.
+  const url = settings.jenkinsUrl || (await lookupEnv(['JENKINS_URL', 'KCI_URL']))?.value || ''
+  const user = (await lookupEnv(['JENKINS_USER', 'JENKINS_USERNAME', 'KCI_USERNAME']))?.value
+  const token = (await lookupEnv(['JENKINS_API_TOKEN', 'JENKINS_TOKEN', 'KCI_TOKEN']))?.value
   let origin: string | undefined
   try {
     origin = url ? new URL(/^https?:\/\//.test(url) ? url : `https://${url}`).origin : undefined
@@ -68,7 +72,7 @@ async function resolveJenkins(settings: Settings): Promise<JenkinsAccess> {
   return { state: 'configured', origin, auth: Buffer.from(`${user}:${token}`).toString('base64') }
 }
 
-/** "kci.example.com" -> "KCI"; falls back to "Jenkins". */
+/** "ci.example.com" -> "CI"; falls back to "Jenkins". */
 function jenkinsLabelFrom(url: string | undefined): string {
   try {
     const host = url ? new URL(url).hostname : ''
@@ -82,9 +86,9 @@ function jenkinsLabelFrom(url: string | undefined): string {
 /* ─────────────────────────── GraphQL ─────────────────────────── */
 
 const PR_QUERY = `
-query Workboard($q: String!) {
+query Workboard($q: String!, $first: Int!) {
   viewer { login }
-  search(query: $q, type: ISSUE, first: 25) {
+  search(query: $q, type: ISSUE, first: $first) {
     issueCount
     nodes {
       ... on PullRequest {
@@ -227,18 +231,33 @@ function deployState(dep: GqlDeployment): DeployState {
   }
 }
 
-const ENV_ORDER = ['dev', 'qa', 'stg', 'prd']
-const ENV_ALIASES: Record<string, string> = { development: 'dev', staging: 'stg', stage: 'stg', prod: 'prd', production: 'prd' }
-const ENV_TOKEN = /(?:^|[^a-z])(dev|development|qa|stg|stage|staging|prd|prod|production)(?=$|[^a-z])/i
+const escapeRe = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-/** "qa(region-1)" -> "qa", "routing-production-region-1" -> "prd"; unknown names are kept as they are. */
-function baseEnvironment(environment: string): string {
-  const token = environment.toLowerCase().match(ENV_TOKEN)?.[1]
-  if (token) return ENV_ALIASES[token] ?? token
-  return environment.replace(/\(.*$/, '').trim().toLowerCase() || environment
+/** Environment grouping and order from the `deployEnvironments` setting. */
+function environmentMatcher(specs: EnvSpec[]): { base: (environment: string) => string; rank: (name: string) => number } {
+  const canonical = new Map<string, string>()
+  for (const spec of specs) for (const word of [spec.name, ...spec.aliases]) if (!canonical.has(word)) canonical.set(word, spec.name)
+  // Longest words first, so "production" wins over "prod".
+  const words = [...canonical.keys()].sort((a, b) => b.length - a.length).map(escapeRe)
+  const token = words.length ? new RegExp(`(?:^|[^a-z])(${words.join('|')})(?=$|[^a-z])`, 'i') : null
+  const order = specs.map((s) => s.name)
+  return {
+    /** "qa(region-1)" -> "qa", "routing-production-region-1" -> "prd"; unknown names are kept as they are. */
+    base: (environment) => {
+      const word = token ? environment.toLowerCase().match(token)?.[1] : undefined
+      if (word) return canonical.get(word) ?? word
+      return environment.replace(/\(.*$/, '').trim().toLowerCase() || environment
+    },
+    rank: (name) => {
+      const index = order.indexOf(name)
+      return index === -1 ? order.length : index
+    },
+  }
 }
 
-function groupDeployments(deployments: GqlDeployment[]): DeployEnv[] {
+function groupDeployments(deployments: GqlDeployment[], envs: ReturnType<typeof environmentMatcher>): DeployEnv[] {
+  const baseEnvironment = envs.base
+  const rank = envs.rank
   const groups = new Map<string, { latest: GqlDeployment; environments: Set<string> }>()
   for (const dep of deployments) {
     const base = baseEnvironment(dep.environment)
@@ -249,10 +268,6 @@ function groupDeployments(deployments: GqlDeployment[]): DeployEnv[] {
     }
     group.environments.add(dep.environment)
     if (Date.parse(dep.createdAt) > Date.parse(group.latest.createdAt)) group.latest = dep
-  }
-  const rank = (name: string): number => {
-    const index = ENV_ORDER.indexOf(name)
-    return index === -1 ? ENV_ORDER.length : index
   }
   return [...groups.entries()]
     .map(([name, { latest, environments }]) => ({
@@ -277,6 +292,7 @@ export async function fetchGithub(settings: Settings): Promise<{
   tokenSource: string
   jenkinsAuth: JenkinsAccess['state']
   jenkinsLabel: string
+  truncated: boolean
 }> {
   let auth = await resolveGithubToken(settings)
   if (!auth) throw new Error('No GitHub token found: run `gh auth login` or set a Personal Access Token in settings')
@@ -284,7 +300,10 @@ export async function fetchGithub(settings: Settings): Promise<{
     fetchJson<GqlResponse>('https://api.github.com/graphql', {
       method: 'POST',
       headers: { authorization: `bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ query: PR_QUERY, variables: { q: effectiveGithubQuery(settings.githubQuery, settings.windowDays, settings.includeMerged) } }),
+      body: JSON.stringify({
+        query: PR_QUERY,
+        variables: { q: effectiveGithubQuery(settings.githubQuery, settings.windowDays, settings.includeMerged), first: settings.maxPullRequests },
+      }),
     }, 45_000)
   let response: GqlResponse | undefined
   for (let attempt = 0; response === undefined; attempt += 1) {
@@ -310,10 +329,16 @@ export async function fetchGithub(settings: Settings): Promise<{
   if (response.errors?.length) log(`GitHub GraphQL partial errors: ${response.errors.map((e) => e.message).join('; ')}`)
 
   const jenkins = await resolveJenkins(settings)
-  let jenkinsLabel = jenkins.origin ? jenkinsLabelFrom(jenkins.origin) : ''
+  let jenkinsLabel = settings.jenkinsName || (jenkins.origin ? jenkinsLabelFrom(jenkins.origin) : '')
+  const prefixes = splitList(settings.jenkinsContexts).map((p) => p.toLowerCase())
+  const jenkinsPrefix = (ctx: GqlContext): string | undefined => {
+    const context = (ctx.context ?? '').toLowerCase()
+    return prefixes.find((p) => context.startsWith(p))
+  }
   const isJenkins = (ctx: GqlContext): boolean =>
     ctx.__typename === 'StatusContext' &&
-    (/^continuous-integration\/jenkins/i.test(ctx.context ?? '') || Boolean(jenkins.origin && ctx.targetUrl?.startsWith(jenkins.origin)))
+    (jenkinsPrefix(ctx) !== undefined || Boolean(jenkins.origin && ctx.targetUrl?.startsWith(jenkins.origin)))
+  const envs = environmentMatcher(parseEnvironments(settings.deployEnvironments))
 
   const prepared: Array<{ pr: PullRequest; raw: RawFailure[]; sha: string }> = []
   for (const node of response.data.search.nodes) {
@@ -331,7 +356,8 @@ export async function fetchGithub(settings: Settings): Promise<{
       const state = checkState(ctx)
       if (isJenkins(ctx)) {
         if (!jenkinsLabel) jenkinsLabel = jenkinsLabelFrom(ctx.targetUrl ?? undefined)
-        const name = (ctx.context ?? '').replace(/^continuous-integration\/jenkins\/?/i, '') || 'build'
+        const prefix = jenkinsPrefix(ctx)
+        const name = (prefix ? (ctx.context ?? '').slice(prefix.length).replace(/^\/+/, '') : ctx.context ?? '') || 'build'
         builds.push({ name, state, url: ctx.targetUrl ?? undefined, description: ctx.description ?? undefined })
         if (isFailing(state)) raw.push({ kind: 'jenkins', name, url: ctx.targetUrl ?? undefined, description: ctx.description ?? undefined })
         continue
@@ -350,7 +376,7 @@ export async function fetchGithub(settings: Settings): Promise<{
     }
     checks.sort((a, b) => CHECK_ORDER[a.state] - CHECK_ORDER[b.state] || a.name.localeCompare(b.name))
 
-    const deployments = groupDeployments([...(head?.deployments?.nodes ?? []), ...(pr.mergeCommit?.deployments?.nodes ?? [])])
+    const deployments = groupDeployments([...(head?.deployments?.nodes ?? []), ...(pr.mergeCommit?.deployments?.nodes ?? [])], envs)
     for (const env of deployments) {
       if (env.state === 'failure') raw.push({ kind: 'deployment', name: `deploy ${env.name}`, url: env.url, description: env.description })
     }
@@ -404,5 +430,6 @@ export async function fetchGithub(settings: Settings): Promise<{
     tokenSource: auth.source,
     jenkinsAuth: jenkins.state,
     jenkinsLabel: jenkinsLabel || 'Jenkins',
+    truncated: response.data.search.issueCount > response.data.search.nodes.length,
   }
 }

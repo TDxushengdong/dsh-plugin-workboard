@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import { fetchGithub } from './github.js'
 import { fetchJira, resolveJira } from './jira.js'
 import { errorText } from './util.js'
-import { normalizeSettings, type WorkboardSettings } from './shared.js'
+import { anySection, jiraSections, normalizeSettings, type WorkboardSettings } from './shared.js'
 
 type Stored = WorkboardSettings & { jiraToken?: string; githubToken?: string }
 
@@ -38,18 +38,27 @@ function loadSettings(dshHome: string): Stored {
 async function main(): Promise<void> {
   const dshHome = arg('--dsh-home') || process.env.DSH_HOME || join(homedir(), '.dsh')
   const settings = loadSettings(dshHome)
-  const creds = await resolveJira(settings)
+  // Hidden parts of the board are not fetched here either; `enabled: false` tells clients to ignore them.
+  const sections = jiraSections(settings)
+  const wantJira = anySection(sections)
+  const creds = wantJira ? await resolveJira(settings) : null
   const [jira, github] = await Promise.allSettled([
-    creds ? fetchJira(creds, settings) : Promise.reject(new Error('Jira is not configured')),
-    fetchGithub(settings),
+    !wantJira ? Promise.resolve(null) : creds ? fetchJira(creds, settings) : Promise.reject(new Error('Jira is not configured')),
+    settings.showPullRequests ? fetchGithub(settings) : Promise.resolve(null),
   ])
 
   const out = {
     generatedAt: new Date().toISOString(),
     windowDays: settings.windowDays,
-    jira: jira.status === 'fulfilled'
+    jira: jira.status === 'fulfilled' && !jira.value
+      ? { ok: true, enabled: false, sections, items: [], mentions: [] }
+      : jira.status === 'fulfilled' && jira.value
       ? {
         ok: true,
+        enabled: true,
+        sections,
+        truncated: jira.value.truncated,
+        mentionError: jira.value.mentionError,
         items: jira.value.items.map((i) => ({
           key: i.key, url: i.url, summary: i.summary, status: i.status, statusCategory: i.statusCategory,
           bucket: i.bucket, reporter: i.reporter ?? null, updated: i.updated,
@@ -59,10 +68,15 @@ async function main(): Promise<void> {
           author: m.author, created: m.created, excerpt: m.excerpt,
         })),
       }
-      : { ok: false, error: errorText(jira.reason), items: [], mentions: [] },
-    github: github.status === 'fulfilled'
+      : { ok: false, enabled: true, sections, error: errorText((jira as PromiseRejectedResult).reason), items: [], mentions: [] },
+    github: github.status === 'fulfilled' && !github.value
+      ? { ok: true, enabled: false, items: [] }
+      : github.status === 'fulfilled' && github.value
       ? {
         ok: true,
+        enabled: true,
+        total: github.value.total,
+        truncated: github.value.truncated,
         jenkinsLabel: github.value.jenkinsLabel,
         items: github.value.items.map((p) => ({
           id: p.id, repo: p.repo, number: p.number, title: p.title, url: p.url, overall: p.overall,
@@ -71,7 +85,7 @@ async function main(): Promise<void> {
           failures: p.failures.map((f) => ({ source: f.source, summary: f.summary, url: f.url ?? null })),
         })),
       }
-      : { ok: false, error: errorText(github.reason), items: [] },
+      : { ok: false, enabled: true, error: errorText((github as PromiseRejectedResult).reason), items: [] },
   }
   process.stdout.write(JSON.stringify(out))
 }

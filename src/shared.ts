@@ -53,9 +53,101 @@ export interface WorkboardSettings {
   imNotifyFailures: boolean
   imNotifyAssignments: boolean
   imNotifyMentions: boolean
-  /** Also announce Jenkins builds (e.g. KCI) that passed. */
+  /** Also announce Jenkins builds that passed. */
   imNotifyBuildSuccess: boolean
+  /** Announce monitored production release workflow completion / approval blockers. */
+  imNotifyReleaseDeployments: boolean
+
+  /* ── Production release automation (host-only worker; exact allowlists). ── */
+  /** Watch new matching workflow runs and approve allowed deployment gates. */
+  releaseApprovalEnabled: boolean
+  /** GitHub organization whose release PRs are watched. */
+  releaseOrganization: string
+  /** Approved release PR discovery and board history window (fixed at 5 days). */
+  releaseDiscoveryDays: number
+  /** Comma-separated exact repositories or trailing-* prefixes allowed for production automation. */
+  releaseRepositories: string
+  /** @deprecated Kept for settings-file compatibility; discovery is driven by approved release PRs. */
+  releaseRepository: string
+  /** @deprecated Kept for settings-file compatibility; workflows are matched by version and name. */
+  releaseWorkflowId: number
+  /** Exact production workflow name, used as a safety check. */
+  releaseWorkflowName: string
+  /** Comma-separated `LABEL=environment` presets rendered as quick region toggles. */
+  releaseRegionPresets: string
+  /** Exact comma-separated GitHub environment names that may be approved. */
+  releaseApprovalEnvironments: string
+  /** Poll interval for active release runs (15-300 seconds). */
+  releasePollSeconds: number
+
+  /* ── Board layout: what is shown. Hidden columns and Jira lists are not fetched at all. ── */
+  /** Jira column (support tickets, assignments, mentions). */
+  showJira: boolean
+  showJiraSupport: boolean
+  showJiraAssigned: boolean
+  showJiraMentions: boolean
+  /** PRs linked to an issue (by Jira key) under each Jira card. */
+  jiraShowLinkedPrs: boolean
+  /** Pull request column. */
+  showPullRequests: boolean
+  prShowLabels: boolean
+  /** CI -> Jenkins builds -> deployments row. */
+  prShowPipeline: boolean
+  prShowFailureReasons: boolean
+  /** Expandable list of GitHub checks. */
+  prShowChecks: boolean
+  /** Jira keys found in the PR title / branch. */
+  prShowLinkedIssues: boolean
+  /** Lines changed and comment count. */
+  prShowStats: boolean
+  /** Sidebar entry badges. */
+  badgeFailingPrs: boolean
+  badgeMentions: boolean
+
+  /* ── Rules ── */
+  /** Comma-separated issue types never shown (default: Epic). */
+  hiddenIssueTypes: string
+  /** Comma-separated status names treated as canceled and hidden (case-insensitive). */
+  canceledStatuses: string
+  /** Maximum issues per Jira list (1-100). */
+  maxJiraIssues: number
+  /** Maximum mentions (1-100). */
+  maxMentions: number
+  /** Maximum pull requests fetched (1-100). */
+  maxPullRequests: number
+  /**
+   * Deployment environments in display order; `name=alias|alias` groups other environment names under one,
+   * e.g. `dev=development, qa, stg=staging|stage, prd=prod|production`. Unknown names are shown as they are.
+   */
+  deployEnvironments: string
+  /** Comma-separated commit status name prefixes that identify Jenkins builds (statuses linking to the Jenkins URL always count). */
+  jenkinsContexts: string
+  /** Display name for Jenkins (e.g. a company name for it). Empty: derived from the Jenkins host name. */
+  jenkinsName: string
+
+  /* ── Desktop pet (optional macOS app, see pet/): it follows these settings within a few seconds. ── */
+  /** Show the pet on the desktop. When off it hides and stops fetching on its own. */
+  petVisible: boolean
+  /** Speech bubbles per event. */
+  petBubbleFailures: boolean
+  petBubbleBuilds: boolean
+  /** One bubble per production release terminal/manual-approval event. */
+  petBubbleReleases: boolean
+  petBubbleMentions: boolean
+  petBubbleAssignments: boolean
+
+  /** DSH UI language (Settings > General), mirrored by the board so IM messages and the desktop pet use it. */
+  language: 'en' | 'zh'
 }
+
+/** Settings that only change how the board looks; changing them does not refetch. */
+export const DISPLAY_ONLY_SETTINGS: ReadonlyArray<keyof WorkboardSettings> = [
+  'autoRefresh', 'refreshMinutes', 'jiraShowLinkedPrs',
+  'prShowLabels', 'prShowPipeline', 'prShowFailureReasons', 'prShowChecks', 'prShowLinkedIssues', 'prShowStats',
+  'badgeFailingPrs', 'badgeMentions',
+  'petVisible', 'petBubbleFailures', 'petBubbleBuilds', 'petBubbleReleases', 'petBubbleMentions', 'petBubbleAssignments',
+  'language',
+]
 
 /** Settings as seen by the client: only reports whether tokens are configured. */
 export interface PublicSettings extends WorkboardSettings {
@@ -91,12 +183,69 @@ export const DEFAULT_SETTINGS: WorkboardSettings = {
   imNotifyAssignments: true,
   imNotifyMentions: true,
   imNotifyBuildSuccess: true,
+  imNotifyReleaseDeployments: true,
+  releaseApprovalEnabled: false,
+  releaseOrganization: 'YourOrg',
+  releaseDiscoveryDays: 5,
+  releaseRepositories: 'YourOrg/*',
+  releaseRepository: 'owner/repo',
+  releaseWorkflowId: 1,
+  releaseWorkflowName: '🔒 Deploy (PRD)',
+  releaseRegionPresets: 'UK=prod-uk, CA=prod-ca, EU=prod-eu, US=prod-us',
+  releaseApprovalEnvironments: 'prod-uk, prod-ca, prod-eu, prod-us',
+  releasePollSeconds: 30,
+  showJira: true,
+  showJiraSupport: true,
+  showJiraAssigned: true,
+  showJiraMentions: true,
+  jiraShowLinkedPrs: true,
+  showPullRequests: true,
+  prShowLabels: true,
+  prShowPipeline: true,
+  prShowFailureReasons: true,
+  prShowChecks: true,
+  prShowLinkedIssues: true,
+  prShowStats: true,
+  badgeFailingPrs: true,
+  badgeMentions: true,
+  hiddenIssueTypes: 'Epic',
+  canceledStatuses: "Canceled, Cancelled, Won't Do, Rejected",
+  maxJiraIssues: 50,
+  maxMentions: 30,
+  maxPullRequests: 25,
+  deployEnvironments: 'dev=development, qa, stg=staging|stage, prd=prod|production',
+  jenkinsContexts: 'continuous-integration/jenkins',
+  jenkinsName: '',
+  petVisible: true,
+  petBubbleFailures: true,
+  petBubbleBuilds: true,
+  petBubbleReleases: true,
+  petBubbleMentions: true,
+  petBubbleAssignments: true,
+  language: 'en',
 }
 
 /* ─────────────────────────── Jira ─────────────────────────── */
 
 export type StatusCategory = 'new' | 'indeterminate' | 'done'
 export type JiraBucket = 'support' | 'assigned'
+
+export interface JiraSections {
+  support: boolean
+  assigned: boolean
+  mentions: boolean
+}
+
+/** Jira lists to fetch; all false when the Jira column is hidden. */
+export function jiraSections(settings: WorkboardSettings): JiraSections {
+  return {
+    support: settings.showJira && settings.showJiraSupport,
+    assigned: settings.showJira && settings.showJiraAssigned,
+    mentions: settings.showJira && settings.showJiraMentions,
+  }
+}
+
+export const anySection = (sections: JiraSections): boolean => sections.support || sections.assigned || sections.mentions
 
 export interface JiraIssue {
   key: string
@@ -213,6 +362,10 @@ export interface SourceResult<T> {
   /** Time of the last successful fetch (ISO). */
   fetchedAt?: string
   total?: number
+  /** False when the source is hidden in settings and therefore not fetched (missing in older snapshots). */
+  enabled?: boolean
+  /** More results exist than the configured limit allowed. */
+  truncated?: boolean
 }
 
 export interface WorkboardSnapshot {
@@ -225,6 +378,8 @@ export interface WorkboardSnapshot {
     site?: string
     mentions: JiraMention[]
     mentionError?: string
+    /** Which Jira lists were fetched (missing in older snapshots: all of them). */
+    sections?: JiraSections
   }
   github: SourceResult<PullRequest> & {
     login?: string
@@ -244,10 +399,45 @@ export interface ImStatus {
   last?: { at: string; ok: boolean; events: number; error?: string }
 }
 
+/** Desktop pet status, from the status file the pet writes next to settings.json. */
+export interface PetStatus {
+  /** The pet has been installed (pet/install.sh wrote its config). */
+  installed: boolean
+  /** The pet process is running. */
+  running: boolean
+  /** The pet window is currently shown. */
+  visible?: boolean
+}
+
+export interface ReleaseOverviewItem {
+  repo: string
+  prNumber: number
+  prUrl: string
+  version: string
+  mergedAt: string
+  runId?: number
+  runUrl?: string
+  status: 'waiting_action' | 'queued' | 'in_progress' | 'completed'
+  conclusion?: string
+  createdAt?: string
+  updatedAt?: string
+  approvals: string[]
+  cannotApprove: string[]
+}
+
+export interface ReleaseOverview {
+  enabled: boolean
+  windowDays: 5
+  lastDiscoveryAt?: string
+  items: ReleaseOverviewItem[]
+}
+
 export interface DataPayload {
   snapshot: WorkboardSnapshot | null
   refreshing: boolean
   settings: PublicSettings
+  pet?: PetStatus
+  release?: ReleaseOverview
 }
 
 /* ─────────────────────────── Helpers ─────────────────────────── */
@@ -305,7 +495,72 @@ export function normalizeSettings(raw: unknown): WorkboardSettings {
     imNotifyAssignments: bool(input.imNotifyAssignments, d.imNotifyAssignments),
     imNotifyMentions: bool(input.imNotifyMentions, d.imNotifyMentions),
     imNotifyBuildSuccess: bool(input.imNotifyBuildSuccess, d.imNotifyBuildSuccess),
+    imNotifyReleaseDeployments: bool(input.imNotifyReleaseDeployments, d.imNotifyReleaseDeployments),
+    releaseApprovalEnabled: bool(input.releaseApprovalEnabled, d.releaseApprovalEnabled),
+    releaseOrganization: /^[-A-Za-z0-9_.]+$/.test(str(input.releaseOrganization, d.releaseOrganization))
+      ? str(input.releaseOrganization, d.releaseOrganization)
+      : d.releaseOrganization,
+    releaseDiscoveryDays: 5,
+    releaseRepositories: normalizeList(input.releaseRepositories, d.releaseRepositories) || d.releaseRepositories,
+    releaseRepository: /^[-A-Za-z0-9_.]+\/[-A-Za-z0-9_.]+$/.test(str(input.releaseRepository, d.releaseRepository))
+      ? str(input.releaseRepository, d.releaseRepository)
+      : d.releaseRepository,
+    releaseWorkflowId: int(input.releaseWorkflowId, d.releaseWorkflowId, 1, Number.MAX_SAFE_INTEGER),
+    releaseWorkflowName: str(input.releaseWorkflowName, d.releaseWorkflowName) || d.releaseWorkflowName,
+    releaseRegionPresets: normalizeList(input.releaseRegionPresets, d.releaseRegionPresets) || d.releaseRegionPresets,
+    releaseApprovalEnvironments: normalizeList(input.releaseApprovalEnvironments, d.releaseApprovalEnvironments) || d.releaseApprovalEnvironments,
+    releasePollSeconds: int(input.releasePollSeconds, d.releasePollSeconds, 15, 300),
+    showJira: bool(input.showJira, d.showJira),
+    showJiraSupport: bool(input.showJiraSupport, d.showJiraSupport),
+    showJiraAssigned: bool(input.showJiraAssigned, d.showJiraAssigned),
+    showJiraMentions: bool(input.showJiraMentions, d.showJiraMentions),
+    jiraShowLinkedPrs: bool(input.jiraShowLinkedPrs, d.jiraShowLinkedPrs),
+    showPullRequests: bool(input.showPullRequests, d.showPullRequests),
+    prShowLabels: bool(input.prShowLabels, d.prShowLabels),
+    prShowPipeline: bool(input.prShowPipeline, d.prShowPipeline),
+    prShowFailureReasons: bool(input.prShowFailureReasons, d.prShowFailureReasons),
+    prShowChecks: bool(input.prShowChecks, d.prShowChecks),
+    prShowLinkedIssues: bool(input.prShowLinkedIssues, d.prShowLinkedIssues),
+    prShowStats: bool(input.prShowStats, d.prShowStats),
+    badgeFailingPrs: bool(input.badgeFailingPrs, d.badgeFailingPrs),
+    badgeMentions: bool(input.badgeMentions, d.badgeMentions),
+    // Empty is allowed for these lists: nothing hidden / no canceled statuses / no grouping / URL match only.
+    hiddenIssueTypes: normalizeList(input.hiddenIssueTypes, d.hiddenIssueTypes),
+    canceledStatuses: normalizeList(input.canceledStatuses, d.canceledStatuses),
+    maxJiraIssues: int(input.maxJiraIssues, d.maxJiraIssues, 1, 100),
+    maxMentions: int(input.maxMentions, d.maxMentions, 1, 100),
+    maxPullRequests: int(input.maxPullRequests, d.maxPullRequests, 1, 100),
+    deployEnvironments: normalizeList(input.deployEnvironments, d.deployEnvironments),
+    jenkinsContexts: normalizeList(input.jenkinsContexts, d.jenkinsContexts),
+    jenkinsName: str(input.jenkinsName, d.jenkinsName),
+    petVisible: bool(input.petVisible, d.petVisible),
+    petBubbleFailures: bool(input.petBubbleFailures, d.petBubbleFailures),
+    petBubbleBuilds: bool(input.petBubbleBuilds, d.petBubbleBuilds),
+    petBubbleReleases: bool(input.petBubbleReleases, d.petBubbleReleases),
+    petBubbleMentions: bool(input.petBubbleMentions, d.petBubbleMentions),
+    petBubbleAssignments: bool(input.petBubbleAssignments, d.petBubbleAssignments),
+    language: input.language === 'zh' || input.language === 'en' ? input.language : d.language,
   }
+}
+
+/** Case- and apostrophe-insensitive name used to compare Jira type / status names. */
+export const nameKey = (value: string): string => value.trim().toLowerCase().replace(/[\u2019`]/g, "'").replace(/\s+/g, ' ')
+
+export interface EnvSpec {
+  name: string
+  aliases: string[]
+}
+
+/** Parse `dev=development, qa, stg=staging|stage` into ordered environments with aliases. */
+export function parseEnvironments(value: string): EnvSpec[] {
+  const out: EnvSpec[] = []
+  for (const entry of splitList(value)) {
+    const [head, rest = ''] = entry.split('=', 2)
+    const name = head.trim().toLowerCase()
+    if (!name || out.some((e) => e.name === name)) continue
+    out.push({ name, aliases: rest.split('|').map((a) => a.trim().toLowerCase()).filter((a) => a && a !== name) })
+  }
+  return out
 }
 
 /**

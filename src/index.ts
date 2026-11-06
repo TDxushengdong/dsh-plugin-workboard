@@ -4,25 +4,31 @@
  * Data sources live in jira.ts and github.ts (failure reasons in failures.ts). When a source fails,
  * the previous data is kept and the error is reported, so the board stays usable.
  */
-import { chmodSync, appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { chmodSync, appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import { fetchGithub } from './github.js'
 import { fetchJira, resolveJira } from './jira.js'
-import { TEST_MESSAGE, diff, filterEvents, formatMessage, type DshImService, type NotifyState } from './notify.js'
+import { diff, filterEvents, formatMessage, testMessage, type DshImService, type NotifyState } from './notify.js'
+import { readReleaseApprovalState, ReleaseApprovalWorker } from './release.js'
 import { errorText, log, setLogger } from './util.js'
 import {
   DATA_API_PATH,
+  DISPLAY_ONLY_SETTINGS,
   IM_API_PATH,
   IM_TEST_API_PATH,
   PLUGIN_ID,
   REFRESH_API_PATH,
   SETTINGS_API_PATH,
+  anySection,
+  jiraSections,
   normalizeSettings,
   type DataPayload,
   type ImStatus,
+  type PetStatus,
+  type ReleaseOverview,
   type PublicSettings,
   type SettingsUpdate,
   type WorkboardSettings,
@@ -150,7 +156,7 @@ export function apply(ctx: Context): void {
       return
     }
     try {
-      const text = formatMessage(wanted, next.github.jenkinsLabel ?? 'Jenkins')
+      const text = formatMessage(wanted, next.github.jenkinsLabel ?? 'Jenkins', current.language)
       await dshIm.send(current.imBotId, current.imTargetId, text, { format: 'markdown', signal: AbortSignal.timeout(30_000) })
       imLast = { at: new Date().toISOString(), ok: true, events: wanted.length }
       log(`IM notification sent (${wanted.length} event(s))`)
@@ -172,7 +178,7 @@ export function apply(ctx: Context): void {
     if (!dshIm || !current.imEnabled || !current.imNotifyFailures || failing.length === 0 || !current.imBotId || !current.imTargetId) return
     try {
       const text = formatMessage(failing.map((pr) => ({ kind: 'failure' as const, pr })), snapshot?.github.jenkinsLabel ?? 'Jenkins',
-        'Workboard: currently failing')
+        current.language, 'currentlyFailing')
       await dshIm.send(current.imBotId, current.imTargetId, text, { format: 'markdown', signal: AbortSignal.timeout(30_000) })
       imLast = { at: new Date().toISOString(), ok: true, events: failing.length }
       log(`IM notification sent for ${failing.length} currently failing PR(s)`)
@@ -200,6 +206,30 @@ export function apply(ctx: Context): void {
       return { available: true, bots: [], error: errorText(error), last: imLast }
     }
   }
+
+  const releaseStateFile = join(pluginDir, 'release-approval-state.json')
+  const releaseWorker = new ReleaseApprovalWorker({
+    statePath: releaseStateFile,
+    getSettings: () => settings,
+    notify: async (text): Promise<boolean> => {
+      const current = settings
+      if (!current.imEnabled || !current.imNotifyReleaseDeployments || !dshIm || !current.imBotId || !current.imTargetId) return false
+      try {
+        await dshIm.send(current.imBotId, current.imTargetId, text, { format: 'markdown', signal: AbortSignal.timeout(30_000) })
+        imLast = { at: new Date().toISOString(), ok: true, events: 1 }
+        log('IM release notification sent')
+      } catch (error) {
+        const code = (error as { code?: string }).code
+        imLast = { at: new Date().toISOString(), ok: false, events: 1, error: `${code ? `${code}: ` : ''}${errorText(error)}` }
+        log(`IM release notification failed: ${imLast.error}`)
+        // Prefer a possible duplicate over silently losing a production-release notification.
+        return false
+      }
+      return true
+    },
+    log,
+  })
+
   let refreshing: Promise<void> | null = null
   /** Settings changed while a refresh was running: run once more with the new settings. */
   let rerun = false
@@ -219,19 +249,28 @@ export function apply(ctx: Context): void {
       const prev = snapshot
       const now = new Date().toISOString()
       const current = settings
-      const creds = await resolveJira(current)
+      // Hidden columns / lists are not fetched at all (no API calls, no errors, no notifications).
+      const sections = jiraSections(current)
+      const wantJira = anySection(sections)
+      const wantGithub = current.showPullRequests
+      const creds = wantJira ? await resolveJira(current) : null
       const [jira, github] = await Promise.allSettled([
-        creds
-          ? fetchJira(creds, current)
-          : Promise.reject(new Error('Jira is not configured: set site, email and API token in settings, or export ATLASSIAN_SITE_NAME / ATLASSIAN_USER_EMAIL / ATLASSIAN_API_TOKEN')),
-        fetchGithub(current),
+        !wantJira
+          ? Promise.resolve(null)
+          : creds
+            ? fetchJira(creds, current)
+            : Promise.reject(new Error('Jira is not configured: set site, email and API token in settings, or export ATLASSIAN_SITE_NAME / ATLASSIAN_USER_EMAIL / ATLASSIAN_API_TOKEN')),
+        wantGithub ? fetchGithub(current) : Promise.resolve(null),
       ])
       const next: WorkboardSnapshot = {
         version: 2,
         generatedAt: now,
-        jira: jira.status === 'fulfilled'
+        jira: jira.status === 'fulfilled' && jira.value === null
+          ? { ok: true, enabled: false, items: [], mentions: [], configured: false, sections }
+          : jira.status === 'fulfilled' && jira.value
           ? {
             ok: true,
+            enabled: true,
             items: jira.value.items,
             fetchedAt: now,
             configured: true,
@@ -239,20 +278,27 @@ export function apply(ctx: Context): void {
             site: creds?.baseUrl,
             mentions: jira.value.mentions,
             mentionError: jira.value.mentionError,
+            sections: jira.value.sections,
+            truncated: jira.value.truncated,
           }
           : {
             ok: false,
             items: prev?.jira.items ?? [],
             fetchedAt: prev?.jira.fetchedAt,
-            error: errorText(jira.reason),
+            error: errorText((jira as PromiseRejectedResult).reason),
             configured: creds !== null,
             authSource: creds?.source,
             site: creds?.baseUrl,
             mentions: prev?.jira.mentions ?? [],
+            sections,
           },
-        github: github.status === 'fulfilled'
+        github: github.status === 'fulfilled' && github.value === null
+          ? { ok: true, enabled: false, items: [] }
+          : github.status === 'fulfilled' && github.value
           ? {
             ok: true,
+            enabled: true,
+            truncated: github.value.truncated,
             items: github.value.items,
             total: github.value.total,
             fetchedAt: now,
@@ -267,15 +313,15 @@ export function apply(ctx: Context): void {
             fetchedAt: prev?.github.fetchedAt,
             login: prev?.github.login,
             jenkinsLabel: prev?.github.jenkinsLabel,
-            error: errorText(github.reason),
+            error: errorText((github as PromiseRejectedResult).reason),
           },
       }
       snapshot = next
       writeSnapshot(next)
       await notify(next)
       log(
-        `Refresh done (${Date.now() - started}ms): Jira ${next.jira.ok ? `${next.jira.items.length} issues, ${next.jira.mentions.length} mentions` : `failed - ${next.jira.error}`}; ` +
-        `GitHub ${next.github.ok ? `${next.github.items.length} PRs` : `failed - ${next.github.error}`}`,
+        `Refresh done (${Date.now() - started}ms): Jira ${next.jira.enabled === false ? 'hidden' : next.jira.ok ? `${next.jira.items.length} issues, ${next.jira.mentions.length} mentions` : `failed - ${next.jira.error}`}; ` +
+        `GitHub ${next.github.enabled === false ? 'hidden' : next.github.ok ? `${next.github.items.length} PRs` : `failed - ${next.github.error}`}`,
       )
     })().finally(() => {
       refreshing = null
@@ -287,7 +333,55 @@ export function apply(ctx: Context): void {
     return refreshing
   }
 
-  const payload = (): DataPayload => ({ snapshot, refreshing: refreshing !== null, settings: publicSettings() })
+  /** The desktop pet writes pet-status.json ({ pid, visible }) when it starts and when it is shown or hidden. */
+  const petStatus = (): PetStatus => {
+    const installed = existsSync(join(homedir(), '.config', 'workboard-pet', 'config.json'))
+    try {
+      const status = JSON.parse(readFileSync(join(pluginDir, 'pet-status.json'), 'utf8')) as { pid?: unknown; visible?: unknown }
+      let running = false
+      if (typeof status.pid === 'number' && status.pid > 0) {
+        try {
+          process.kill(status.pid, 0)
+          running = true
+        } catch (error) {
+          running = (error as { code?: string }).code === 'EPERM'
+        }
+      }
+      return { installed, running, visible: running ? status.visible === true : undefined }
+    } catch {
+      return { installed, running: false }
+    }
+  }
+
+  const releaseOverview = (): ReleaseOverview => {
+    const state = readReleaseApprovalState(releaseStateFile)
+    const cutoff = Date.now() - 5 * 86_400_000
+    const key = (repo: string, prNumber: number): string => `${repo.toLowerCase()}#${prNumber}`
+    const records = new Map((state?.records ?? []).map((record) => [key(record.repo, record.prNumber), record]))
+    const items = [...(state?.recentReleases ?? [])]
+    const present = new Set(items.map((item) => key(item.repo, item.prNumber)))
+    for (const pr of state?.pendingPullRequests ?? []) {
+      if (Date.parse(pr.mergedAt) < cutoff || present.has(pr.key)) continue
+      items.push({ repo: pr.repo, prNumber: pr.number, prUrl: pr.url, version: pr.version, mergedAt: pr.mergedAt,
+        status: 'waiting_action', approvals: [], cannotApprove: [] })
+    }
+    const normalized = items
+      .filter((item) => Date.parse(item.mergedAt) >= cutoff)
+      .map((item) => {
+        const record = records.get(key(item.repo, item.prNumber))
+        if (!record) return item
+        const status: ReleaseOverview['items'][number]['status'] = record.status === 'completed' ? 'completed' : record.status === 'in_progress' ? 'in_progress' : 'queued'
+        return { ...item, runId: record.runId, runUrl: record.url, status,
+          conclusion: record.conclusion, createdAt: record.createdAt, updatedAt: record.completedAt ?? record.lastPollAt,
+          approvals: record.approvals, cannotApprove: record.cannotApprove }
+      })
+      .sort((a, b) => Date.parse(b.updatedAt ?? b.createdAt ?? b.mergedAt) - Date.parse(a.updatedAt ?? a.createdAt ?? a.mergedAt))
+    return { enabled: settings.releaseApprovalEnabled, windowDays: 5, lastDiscoveryAt: state?.lastDiscoveryAt, items: normalized }
+  }
+
+  const payload = (): DataPayload => ({
+    snapshot, refreshing: refreshing !== null, settings: publicSettings(), pet: petStatus(), release: releaseOverview(),
+  })
 
   /* ─────────── HTTP API ─────────── */
 
@@ -327,9 +421,10 @@ export function apply(ctx: Context): void {
               jiraToken: update.clearJiraToken ? undefined : update.jiraToken?.trim() || settings.jiraToken,
               githubToken: update.clearGithubToken ? undefined : update.githubToken?.trim() || settings.githubToken,
             }
-            // Only settings that change what is fetched trigger a refresh.
+            // Only settings that change what is fetched trigger a refresh (not display-only or IM settings).
+            const displayOnly = new Set<string>(DISPLAY_ONLY_SETTINGS)
             const sourceKey = (value: StoredSettings): string => JSON.stringify(
-              Object.entries(value).filter(([key]) => key !== 'autoRefresh' && key !== 'refreshMinutes' && !key.startsWith('im')))
+              Object.entries(value).filter(([key]) => !displayOnly.has(key) && !key.startsWith('im') && !key.startsWith('release')))
             const sourcesChanged = sourceKey(merged) !== sourceKey(settings)
             const imActivated = merged.imEnabled &&
               (!settings.imEnabled || merged.imBotId !== settings.imBotId || merged.imTargetId !== settings.imTargetId)
@@ -337,6 +432,7 @@ export function apply(ctx: Context): void {
             writeSettings(merged)
             if (sourcesChanged) void refresh(true)
             if (imActivated) void sendCurrentFailures()
+            releaseWorker.poke()
             sendJson(res, 200, publicSettings())
           } catch (error) {
             sendJson(res, 400, { error: 'INVALID_SETTINGS', message: errorText(error) })
@@ -385,7 +481,7 @@ export function apply(ctx: Context): void {
               sendJson(res, 200, { sent: false, error: 'Choose a bot and a target first' })
               return
             }
-            const result = await dshIm.send(botId, targetId, TEST_MESSAGE, { format: 'markdown', signal: AbortSignal.timeout(30_000) })
+            const result = await dshIm.send(botId, targetId, testMessage(settings.language), { format: 'markdown', signal: AbortSignal.timeout(30_000) })
             sendJson(res, 200, { sent: result?.sent === true })
           } catch (error) {
             const code = (error as { code?: string }).code
@@ -399,7 +495,9 @@ export function apply(ctx: Context): void {
     }, `${PLUGIN_ID}: http api`)
   })
 
-  /* ─────────── Scheduled refresh ─────────── */
+  /* ─────────── Scheduled refresh + release approvals ─────────── */
+
+  ctx.effect(() => releaseWorker.start(), `${PLUGIN_ID}: release approvals`)
 
   ctx.effect(() => {
     const tick = (): void => {

@@ -15,6 +15,7 @@ import {
   type PublicSettings,
   type SettingsUpdate,
 } from '../shared'
+import { tr } from './i18n'
 
 export interface StoreState {
   open: boolean
@@ -135,7 +136,7 @@ export class WorkboardStore {
       const data = (await response.json()) as DataPayload
       this.set({ data, loading: false, refreshing: this.state.refreshing || data.refreshing, error: undefined })
     } catch (error) {
-      this.set({ loading: false, error: `Cannot reach the plugin backend: ${error instanceof Error ? error.message : String(error)}` })
+      this.set({ loading: false, error: tr('error.backend', { error: error instanceof Error ? error.message : String(error) }) })
     }
   }
 
@@ -148,7 +149,7 @@ export class WorkboardStore {
       const data = (await response.json()) as DataPayload
       this.set({ data, refreshing: false, error: undefined })
     } catch (error) {
-      this.set({ refreshing: false, error: `Refresh failed: ${error instanceof Error ? error.message : String(error)}` })
+      this.set({ refreshing: false, error: tr('error.refresh', { error: error instanceof Error ? error.message : String(error) }) })
     }
   }
 
@@ -192,8 +193,35 @@ export class WorkboardStore {
       void this.refresh()
       return true
     } catch (error) {
-      this.set({ saving: false, error: `Save failed: ${error instanceof Error ? error.message : String(error)}` })
+      this.set({ saving: false, error: tr('error.save', { error: error instanceof Error ? error.message : String(error) }) })
       return false
+    }
+  }
+
+  /**
+   * Tell the host the DSH language, so IM messages and the desktop pet use it too. Silent: no refresh, no
+   * saving state; it only writes when the host has a different value.
+   */
+  private syncingLanguage: string | null = null
+
+  async syncLanguage(language: 'zh' | 'en'): Promise<void> {
+    const settings = this.state.data?.settings
+    if (!settings || settings.language === language || this.syncingLanguage === language) return
+    this.syncingLanguage = language
+    try {
+      const response = await fetch(SETTINGS_API_PATH, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ language }),
+      })
+      if (!response.ok) return
+      const body = (await response.json().catch(() => null)) as PublicSettings | null
+      const data = this.state.data
+      if (body && data) this.set({ data: { ...data, settings: body } })
+    } catch {
+      /* the host keeps its previous language; the next data load retries */
+    } finally {
+      this.syncingLanguage = null
     }
   }
 }

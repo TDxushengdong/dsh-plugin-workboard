@@ -4,7 +4,17 @@
  */
 import { lookupEnv } from './env.js'
 import { errorText, fetchJson, mapLimit, toIso } from './util.js'
-import { splitList, type JiraBucket, type JiraIssue, type JiraMention, type StatusCategory, type WorkboardSettings } from './shared.js'
+import {
+  jiraSections,
+  nameKey,
+  splitList,
+  type JiraBucket,
+  type JiraIssue,
+  type JiraMention,
+  type JiraSections,
+  type StatusCategory,
+  type WorkboardSettings,
+} from './shared.js'
 
 export interface JiraCreds {
   baseUrl: string
@@ -61,8 +71,6 @@ interface JiraComment {
 }
 
 const FIELDS = ['summary', 'status', 'issuetype', 'priority', 'project', 'updated', 'reporter']
-const HIDDEN_TYPES = /^epic$/i
-const CANCELED_STATUS = /^(cancel+ed|won'?t do|rejected)$/i
 
 const quote = (value: string): string => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 
@@ -90,8 +98,9 @@ function adfText(node: AdfNode | undefined): string {
 export async function fetchJira(
   creds: JiraCreds,
   settings: WorkboardSettings,
-): Promise<{ items: JiraIssue[]; mentions: JiraMention[]; mentionError?: string }> {
+): Promise<{ items: JiraIssue[]; mentions: JiraMention[]; mentionError?: string; sections: JiraSections; truncated: boolean }> {
   const base = creds.baseUrl
+  const sections = jiraSections(settings)
   const auth = Buffer.from(`${creds.email}:${creds.token}`).toString('base64')
   const headers = { authorization: `Basic ${auth}`, 'content-type': 'application/json' }
 
@@ -118,28 +127,39 @@ export async function fetchJira(
   const types = splitList(settings.supportIssueTypes).map(quote).join(', ')
   const labels = splitList(settings.excludedLabels)
   const projects = splitList(settings.excludedProjects)
+  const hiddenTypeNames = splitList(settings.hiddenIssueTypes)
+  const canceledStatusNames = splitList(settings.canceledStatuses)
   const labelClause =
     (labels.length ? ` AND (labels is EMPTY OR labels not in (${labels.map(quote).join(', ')}))` : '') +
     (projects.length ? ` AND project not in (${projects.map(quote).join(', ')})` : '')
+  // Apply visibility rules before maxResults so hidden rows cannot crowd visible work out of the result page.
+  const visibilityClause =
+    (hiddenTypeNames.length ? ` AND issuetype not in (${hiddenTypeNames.map(quote).join(', ')})` : '') +
+    (canceledStatusNames.length ? ` AND status not in (${canceledStatusNames.map(quote).join(', ')})` : '')
 
   // Only issues with activity inside the window; finished ones stay only if they were finished inside it.
   const days = settings.windowDays
   const windowClause = `updated >= -${days}d AND (statusCategory != Done OR statusCategoryChangedDate >= -${days}d)`
-  const supportJql = `assignee = currentUser() AND issuetype in (${types}) AND ${windowClause}${labelClause} ORDER BY priority DESC, updated DESC`
-  const assignedJql = `assignee = currentUser() AND reporter != currentUser() AND issuetype not in (${types}) AND ${windowClause}${labelClause} ORDER BY updated DESC`
+  const supportJql = `assignee = currentUser() AND issuetype in (${types}) AND ${windowClause}${labelClause}${visibilityClause} ORDER BY priority DESC, updated DESC`
+  const assignedJql = `assignee = currentUser() AND reporter != currentUser() AND issuetype not in (${types}) AND ${windowClause}${labelClause}${visibilityClause} ORDER BY updated DESC`
   const mentionJql = `comment ~ ${quote(me.accountId)} AND updated >= -${days}d${labelClause} ORDER BY updated DESC`
 
+  // Hidden lists are not fetched at all.
+  const limit = settings.maxJiraIssues
   const [support, assigned, mentionResult] = await Promise.all([
-    search(supportJql, 50),
-    search(assignedJql, 50),
-    fetchMentions(),
+    sections.support ? search(supportJql, limit + 1) : Promise.resolve([]),
+    sections.assigned ? search(assignedJql, limit + 1) : Promise.resolve([]),
+    sections.mentions ? fetchMentions() : Promise.resolve({ mentions: [] as JiraMention[] }),
   ])
+  const truncated = support.length > limit || assigned.length > limit
+  const hiddenTypes = new Set(hiddenTypeNames.map(nameKey))
+  const canceled = new Set(canceledStatusNames.map(nameKey))
 
   const items: JiraIssue[] = []
   const seen = new Set<string>()
   const add = (issue: SearchIssue, bucket: JiraBucket): void => {
     const f = issue.fields ?? {}
-    if (seen.has(issue.key) || HIDDEN_TYPES.test(f.issuetype?.name ?? '') || CANCELED_STATUS.test(f.status?.name ?? '')) return
+    if (seen.has(issue.key) || hiddenTypes.has(nameKey(f.issuetype?.name ?? '')) || canceled.has(nameKey(f.status?.name ?? ''))) return
     seen.add(issue.key)
     const cat = f.status?.statusCategory?.key
     const statusCategory: StatusCategory = cat === 'done' ? 'done' : cat === 'indeterminate' ? 'indeterminate' : 'new'
@@ -159,13 +179,13 @@ export async function fetchJira(
       bucket,
     })
   }
-  support.forEach((issue) => add(issue, 'support'))
-  assigned.forEach((issue) => add(issue, 'assigned'))
-  return { items, ...mentionResult }
+  support.slice(0, limit).forEach((issue) => add(issue, 'support'))
+  assigned.slice(0, limit).forEach((issue) => add(issue, 'assigned'))
+  return { items, ...mentionResult, sections, truncated }
 
   async function fetchMentions(): Promise<{ mentions: JiraMention[]; mentionError?: string }> {
     try {
-      const candidates = await search(mentionJql, 30, ['summary', 'status'])
+      const candidates = await search(mentionJql, settings.maxMentions, ['summary', 'status'])
       const since = Date.now() - days * 86_400_000
       const perIssue = await mapLimit(candidates, 6, async (issue) => {
         const data = await fetchJson<{ comments?: JiraComment[] }>(
@@ -193,7 +213,7 @@ export async function fetchJira(
         }
         return found
       })
-      const mentions = perIssue.flat().sort((a, b) => Date.parse(b.created) - Date.parse(a.created)).slice(0, 30)
+      const mentions = perIssue.flat().sort((a, b) => Date.parse(b.created) - Date.parse(a.created)).slice(0, settings.maxMentions)
       return { mentions }
     } catch (error) {
       return { mentions: [], mentionError: errorText(error) }

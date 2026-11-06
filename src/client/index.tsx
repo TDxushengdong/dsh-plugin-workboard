@@ -3,8 +3,11 @@
  *   - sidebar.footer.action: "Workboard" entry in the sidebar (badge = PRs with failing CI);
  *   - shell.overlay: full-screen board (Jira swimlanes + my PRs with CI status);
  *   - settings.section: Jira / GitHub configuration in the settings page.
+ * All copy follows the DSH language (Settings > General); the language is also mirrored to the host settings,
+ * so IM messages and the desktop pet use it.
  */
 import { BoardOverlay, SettingsSection, SidebarAction, WORKBOARD_CSS } from './board'
+import { currentLang, installLocale, tr, type LocaleService } from './i18n'
 import { WorkboardStore } from './store'
 
 interface SlotsService {
@@ -25,12 +28,31 @@ interface ClientContext {
 
 const ID = '@dsh-external/dsh-plugin-workboard'
 
-export const inject = ['slots']
+export const inject = ['slots', 'locale']
 
 export function apply(ctx: ClientContext): void {
   const slots = ctx.get('slots') as SlotsService | undefined
   if (!slots) return
   const store = new WorkboardStore()
+
+  const locale = ctx.get('locale') as LocaleService | undefined
+  if (locale) {
+    ctx.effect(() => installLocale(locale), `${ID}: dictionaries`)
+    // Mirror the DSH language to the host (IM messages, desktop pet): on start, on every switch, and after loads.
+    ctx.effect(() => {
+      const sync = (): void => void store.syncLanguage(currentLang())
+      const offLocale = locale.subscribe(sync)
+      const offStore = store.subscribe(() => {
+        const settings = store.getSnapshot().data?.settings
+        if (settings && settings.language !== currentLang()) sync()
+      })
+      sync()
+      return () => {
+        offLocale()
+        offStore()
+      }
+    }, `${ID}: language sync`)
+  }
 
   ctx.effect(() => {
     const style = document.createElement('style')
@@ -47,7 +69,7 @@ export function apply(ctx: ClientContext): void {
       name: 'sidebar.footer.action',
       id: 'workboard',
       order: 5,
-      label: () => 'Workboard',
+      label: () => tr('app.name'),
       inject: () => ({ store }),
     }, SidebarAction),
   )
@@ -66,7 +88,7 @@ export function apply(ctx: ClientContext): void {
       name: 'settings.section',
       id: 'workboard',
       order: 18,
-      label: () => 'Workboard',
+      label: () => tr('app.name'),
       inject: () => ({ store }),
     }, SettingsSection),
   )
