@@ -75,7 +75,7 @@ export interface WorkboardSettings {
   releaseWorkflowName: string
   /** Comma-separated `LABEL=environment` presets rendered as quick region toggles. */
   releaseRegionPresets: string
-  /** Exact comma-separated GitHub environment names that may be approved. */
+  /** Comma-separated exact GitHub environment names or `*` glob patterns that may be approved. */
   releaseApprovalEnvironments: string
   /** Poll interval for active release runs (15-300 seconds). */
   releasePollSeconds: number
@@ -191,8 +191,8 @@ export const DEFAULT_SETTINGS: WorkboardSettings = {
   releaseRepository: 'owner/repo',
   releaseWorkflowId: 1,
   releaseWorkflowName: '🔒 Deploy (PRD)',
-  releaseRegionPresets: 'UK=prod-uk, CA=prod-ca, EU=prod-eu, US=prod-us',
-  releaseApprovalEnvironments: 'prod-uk, prod-ca, prod-eu, prod-us',
+  releaseRegionPresets: 'UK=*prod-uk*, CA=*prod-ca*, EU=*prod-eu*, US=*prod-us*',
+  releaseApprovalEnvironments: '*prod-uk*, *prod-ca*, *prod-eu*, *prod-us*',
   releasePollSeconds: 30,
   showJira: true,
   showJiraSupport: true,

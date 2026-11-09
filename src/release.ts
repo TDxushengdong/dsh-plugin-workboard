@@ -112,11 +112,23 @@ const fingerprint = (s: Settings): string => [
   s.releaseWorkflowName,
 ].join('::')
 
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** Exact environment name or a glob using `*`; the whole environment name must match. */
+export function environmentAllowed(environment: string, configured: string[]): boolean {
+  const value = environment.toLowerCase()
+  return configured.some((entry) => {
+    const pattern = entry.trim().toLowerCase()
+    if (!pattern) return false
+    const source = pattern.split('*').map(escapeRegExp).join('.*')
+    return new RegExp(`^${source}$`).test(value)
+  })
+}
+
 export function selectApprovableDeployments(pending: PendingDeployment[], allowedNames: string[]): {
   approvable: PendingDeployment[]; blocked: PendingDeployment[]
 } {
-  const allowed = new Set(allowedNames.map((name) => name.toLowerCase()))
-  const selected = pending.filter((item) => allowed.has(item.environment.name.toLowerCase()))
+  const selected = pending.filter((item) => environmentAllowed(item.environment.name, allowedNames))
   return {
     approvable: selected.filter((item) => item.current_user_can_approve),
     blocked: selected.filter((item) => !item.current_user_can_approve),

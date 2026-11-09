@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { extractReleaseVersion, formatReleaseMessage, matchingProductionRun, ReleaseApprovalWorker, repositoryAllowed, selectApprovableDeployments } from '../lib/release.js'
+import { environmentAllowed, extractReleaseVersion, formatReleaseMessage, matchingProductionRun, ReleaseApprovalWorker, repositoryAllowed, selectApprovableDeployments } from '../lib/release.js'
 import { normalizeSettings } from '../lib/shared.js'
 
 const run = { id: 101, name: '🔒 Deploy (PRD)', event: 'workflow_dispatch', status: 'in_progress', conclusion: null, head_branch: '3.57.3', created_at: '2026-11-04T08:43:43Z', updated_at: '2026-11-04T09:26:38Z', html_url: 'https://github.com/ExampleOrg/example-service/actions/runs/101' }
@@ -42,13 +42,15 @@ test('matches production action only when repo PR version and post-merge timing 
   assert.equal(matchingProductionRun([completed, active], pr, '🔒 Deploy (PRD)')?.id, 102)
 })
 
-test('only exact allowlisted environments with approval permission are selected', () => {
+test('exact and glob environment allowlists select only configured regions with permission', () => {
+  assert.equal(environmentAllowed('service-prod-uk-rollout-15%', ['*prod-uk*']), true)
+  assert.equal(environmentAllowed('service-prod-ap-rollout-15%', ['*prod-uk*']), false)
   const pending = [
-    { environment: { id: 1, name: 'prod-uk' }, current_user_can_approve: true },
+    { environment: { id: 1, name: 'service-prod-uk-rollout-15%' }, current_user_can_approve: true },
     { environment: { id: 2, name: 'prod-ca' }, current_user_can_approve: false },
     { environment: { id: 3, name: 'prod-ap' }, current_user_can_approve: true },
   ]
-  const result = selectApprovableDeployments(pending, ['prod-uk', 'prod-ca'])
+  const result = selectApprovableDeployments(pending, ['*prod-uk*', 'prod-ca'])
   assert.deepEqual(result.approvable.map((item) => item.environment.id), [1])
   assert.deepEqual(result.blocked.map((item) => item.environment.id), [2])
 })
